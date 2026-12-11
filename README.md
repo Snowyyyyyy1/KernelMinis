@@ -35,8 +35,9 @@ behavior and receive the session and host paths explicitly through
 git clone --recurse-submodules https://github.com/Snowyyyyyy1/KernelMinis.git
 cd KernelMinis
 
-# 1. Engine (Go 1.26, Xcode; the kernel step needs Docker)
-(cd deps/kernelminis-engine && make && go run ./internal/cmd/build_kernel)
+# 1. Engine (Go 1.26, Xcode, GitHub CLI). make downloads the guest and kernel
+#    from the engine's releases and builds both frameworks.
+(cd deps/kernelminis-engine && make)
 
 # 2. OpenMinis native dependencies, as in BUILDING.md
 ./deps/build_lame.sh && ./deps/build_ffmpeg.sh
@@ -59,12 +60,15 @@ Without a debugger attached, iOS does not let the app create executable memory,
 so guest code runs in the interpreter. The engine can link precompiled guest
 code instead. The tables are not committed (hundreds of megabytes, translated
 from third-party binaries); generate them on an Apple silicon Mac with
-`deps/kernelminis-engine/Tools/aot_gen/README.md`.
+`deps/kernelminis-engine/Tools/aot_gen/README.md`. The engine's release
+workflow records the same corpus on a GitHub macOS runner.
 
 Measured on macOS with the OpenMinis AOJIT test cases, interpreter only: the
 held-out cases took 13 s without the tables and 5 s with them; the trained
-cases took 229 s and 77 s. On the iOS Simulator a Python workload took 6.8 s
-and 1.5 s. Results on iPhones have not been measured yet.
+cases took 229 s and 74 s. Blocks also bind by content, so after an
+`apk upgrade` (new musl, BusyBox and zlib builds) the trained cases took 100 s,
+against 160 s with exact page matches only. On the iOS Simulator a Python
+workload took 6.8 s and 1.5 s. Results on iPhones have not been measured yet.
 
 ## Repository layout
 
