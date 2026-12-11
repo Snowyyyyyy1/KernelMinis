@@ -1,22 +1,9 @@
-// SessionFileChangeTracker.swift
-//
-// Receives file change events from the iSH fakefs bind-mount tracker
-// (`fakefs_record_change` in deps/ish/fs/fake.c) via ISHKernel, dedupes
-// them per (sessionId, relPath), and exposes drain APIs for SyncCore to
-// translate them into SessionFile dirty rows just before push.
-//
-// Design:
-//   - Producer: ISHKernel handler queue → `recordBatch(_:)`.
-//   - Storage: in-memory dict, last-write-wins per relPath.
-//   - Consumer: SyncCore.sendNow() calls `drainAll()` before scanning
-//     sync_dirty_records, so any pending file changes turn into
-//     SessionFile dirty rows for this push cycle.
-//
-// Concurrency: actor isolates producer/consumer. Producers `await` to
-// record (cheap; producer lives on a serial queue and accepts arbitrary
-// latency since the C-side ring buffer absorbs bursts). The consumer
-// drains and clears atomically — events recorded between drain and
-// markDirty stay in the next snapshot, never lost.
+/**
+ * [INPUT]: depends on host-backed session buckets under ChatStore.minisBaseURL and the global skills directory on AIChatViewModel
+ * [OUTPUT]: exports SessionFileChangeTracker, installSessionFileChangeTracker, and SkillFilesystemNotifier
+ * [POS]: host filesystem observation MVP for SessionFile sync after fakefs removal; ownership remains path-derived and drain semantics remain atomic
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 
 import Foundation
 import OSLog
@@ -48,10 +35,9 @@ actor SessionFileChangeTracker {
 
     // MARK: - Producer
 
-    /// Called by the ISHKernel handler block on its serial queue. Each
+    /// Called by the host watcher scan on its serial queue. Each
     /// event is a (sessionId, linuxPath, op, ts_ns) tuple — the sessionId
-    /// is captured *synchronously* on the producer side (the ISHKernel
-    /// handler block) at event-receive time, NOT here, because by the
+    /// is captured *synchronously* on the producer side (the watcher scan) at event-receive time, NOT here, because by the
     /// time this actor method runs the user could have switched sessions
     /// and the mount snapshot may have moved. See `installSessionFileChangeTracker`
     /// for where the sid is captured.
@@ -205,13 +191,13 @@ actor SessionFileChangeTracker {
 
     // MARK: - Path parsing
 
-    /// Resolve a path emitted by the iSH realfs hook into a SessionFile
+    /// Resolve a path emitted by the host filesystem watcher into a SessionFile
     /// relative path ("<subdir>/<rel>"), or return nil to ignore.
     ///
     /// realfs may surface either of two path shapes for the same logical
     /// file:
     ///
-    ///   • Guest path:  `/var/minis/<subdir>/<rel>` (fakefs path-normalize
+    ///   • Guest path:  `/var/minis/<subdir>/<rel>` (host-share path normalization
     ///     left the bind-mount symlink alone, e.g. unlink/rename)
     ///   • Host path:   `<minisBaseURL>/<sid>/<subdir>/<rel>` (path-normalize
     ///     dereferenced the symlink — common for open() of a regular file
@@ -220,7 +206,7 @@ actor SessionFileChangeTracker {
     /// The mapping decision lives entirely on the Swift side so iSH
     /// stays unaware of the "session" concept. The expected sessionId
     /// is passed in from the producer (captured at event-receive time
-    /// from ISHExecutionCoordinator's mount snapshot).
+    /// from the watcher's path-derived owner).
     nonisolated static func resolveSessionRelative(
         rawPath: String, sessionId: String, minisBaseURL: URL
     ) -> String? {
@@ -268,81 +254,167 @@ actor SessionFileChangeTracker {
     }
 }
 
-// MARK: - ISHKernel installation
+// MARK: - Host filesystem watcher installation
 
-/// Install the iSH fakefs change handler that pumps events into the
-/// tracker actor. Call once at app launch after ISHKernel has booted.
-///
-/// iSH stays agnostic about Minis sessions — this Swift bridge knows the
-/// per-session host directory layout (`<minisBaseURL>/<sid>/<subdir>/...`)
-/// and the bind-mount guest layout (`/var/minis/<subdir>/...`), and resolves
-/// either shape to a SessionFile recordId on the consumer (actor) side.
-func installSessionFileChangeTracker(kernel: ISHKernel) {
-    let installLogger = AppLogger(category: "SessionFileTracker")
-    installLogger.info("[SessionFileTracker] installing fakefs change handler — iSH realfs writes/unlinks/renames under /var/minis/{workspace,attachments,browser,offloads} (or the equivalent host APFS path) will be queued for iCloud SessionFile sync")
-    // Captured at install time; minisBaseURL doesn't change for the
-    // lifetime of the app process.
-    let minisBaseURL = ChatStore.shared.minisBaseURL
-    kernel.installFakefsChangeHandler { events in
-        // Block runs on ISHKernel's private serial queue. Each event carries
-        // the fs_context u64 that was stamped on the task group that issued
-        // the write/delete; MinisFsRouter maps that back to the sid that
-        // owns the per-session bucket. Events from skills/shared/memory
-        // (no per-session routing → fs_context = 0) fall back to the most
-        // recently active session — those buckets are global so the SessionFile
-        // ownership is approximate by design.
-        guard !events.isEmpty else { return }
-        let fallbackSid = ISHExecutionCoordinator.mountedSessionIdSnapshot
-        var tuples: [(sid: String, rawPath: String, op: Int, tsNs: Int64)] = []
-        tuples.reserveCapacity(events.count)
-        for event in events {
-            let resolvedSid: String?
-            if event.fsContext != 0 {
-                resolvedSid = MinisFsRouter.shared.sid(for: event.fsContext) ?? fallbackSid
-            } else {
-                resolvedSid = fallbackSid
-            }
-            guard let sid = resolvedSid else { continue }
-            tuples.append((sid, event.linuxPath, Int(event.op), event.timestampNs))
+private struct HostFileFingerprint: Equatable {
+    let mtimeNs: Int64
+    let size: Int64
+}
+
+/// Poll-based host watcher used until Swipterm exposes a runtime file-change
+/// notification API. This is intentionally conservative: the first scan is a
+/// baseline, later scans report only new/changed/missing regular files under
+/// workspace/attachments/browser/offloads. Session ownership comes from the
+/// path component, never from a global "active" session.
+final class HostMinisFilesystemWatcher: @unchecked Sendable {
+    static let shared = HostMinisFilesystemWatcher()
+
+    private let queue = DispatchQueue(label: "minis.host-session-file-watcher", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var baselines: [String: [String: HostFileFingerprint]] = [:]
+    private var skillsFingerprint: (count: Int, latestMtimeNs: Int64)?
+    private var minisBaseURL: URL?
+    private var skillsURL: URL?
+
+    private init() {}
+
+    func start(minisBaseURL: URL, skillsURL: URL) {
+        queue.async {
+            guard self.timer == nil else { return }
+            self.minisBaseURL = minisBaseURL
+            self.skillsURL = skillsURL
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now() + .milliseconds(250), repeating: 2.0)
+            timer.setEventHandler { [weak self] in self?.scanNow() }
+            timer.resume()
+            self.timer = timer
         }
-        if !tuples.isEmpty {
+    }
+
+    private func scanNow() {
+        guard let minisBaseURL else { return }
+        scanSessions(minisBaseURL: minisBaseURL)
+        if let skillsURL { scanSkills(skillsURL) }
+    }
+
+    private func scanSessions(minisBaseURL: URL) {
+        let fm = FileManager.default
+        guard let sessionDirs = try? fm.contentsOfDirectory(
+            at: minisBaseURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        var liveSessions = Set<String>()
+        let buckets = ["workspace", "attachments", "browser", "offloads"]
+
+        for sessionURL in sessionDirs {
+            let sid = sessionURL.lastPathComponent
+            guard MinisHostShareResolver.isSafePathComponent(sid) else { continue }
+            guard (try? sessionURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            liveSessions.insert(sid)
+            var current: [String: HostFileFingerprint] = [:]
+            for bucket in buckets {
+                let root = sessionURL.appendingPathComponent(bucket, isDirectory: true)
+                guard fm.fileExists(atPath: root.path),
+                      let enumerator = fm.enumerator(
+                        at: root,
+                        includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                        options: [.skipsPackageDescendants]
+                      ) else { continue }
+                for case let file as URL in enumerator {
+                    autoreleasepool {
+                        var isDir: ObjCBool = false
+                        guard fm.fileExists(atPath: file.path, isDirectory: &isDir), !isDir.boolValue else { return }
+                        var rel = file.path.replacingOccurrences(of: root.path, with: "")
+                        if rel.hasPrefix("/") { rel.removeFirst() }
+                        guard !rel.isEmpty else { return }
+                        let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                        let mtime = values?.contentModificationDate ?? .distantPast
+                        let size = Int64(values?.fileSize ?? 0)
+                        current["\(bucket)/\(rel)"] = HostFileFingerprint(
+                            mtimeNs: Int64(mtime.timeIntervalSince1970 * 1_000_000_000), size: size
+                        )
+                    }
+                }
+            }
+
+            guard let previous = baselines[sid] else {
+                baselines[sid] = current
+                continue
+            }
+            var events: [(sid: String, rawPath: String, op: Int, tsNs: Int64)] = []
+            let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
+            for (rel, fingerprint) in current where previous[rel] != fingerprint {
+                let hostPath = sessionURL.appendingPathComponent(rel).path
+                events.append((sid, hostPath, 0, nowNs))
+            }
+            for rel in previous.keys where current[rel] == nil {
+                let hostPath = sessionURL.appendingPathComponent(rel).path
+                events.append((sid, hostPath, 1, nowNs))
+            }
+            baselines[sid] = current
+            if !events.isEmpty {
+                Task.detached(priority: .utility) {
+                    await SessionFileChangeTracker.shared.recordBatch(events, minisBaseURL: minisBaseURL)
+                }
+            }
+        }
+
+        // A deleted session bucket means every previously known file in it is
+        // gone. Preserve delete ordering through the same atomic tracker queue.
+        for sid in baselines.keys where !liveSessions.contains(sid) {
+            let previous = baselines.removeValue(forKey: sid) ?? [:]
+            guard !previous.isEmpty else { continue }
+            let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
+            let events = previous.keys.map {
+                (sid, minisBaseURL.appendingPathComponent(sid).appendingPathComponent($0).path, 1, nowNs)
+            }
             Task.detached(priority: .utility) {
-                await SessionFileChangeTracker.shared.recordBatch(tuples, minisBaseURL: minisBaseURL)
+                await SessionFileChangeTracker.shared.recordBatch(events, minisBaseURL: minisBaseURL)
             }
         }
+    }
 
-        // Skills side-channel: if any event in this batch touched a
-        // path under `/var/minis/skills/` (or the equivalent host APFS
-        // path), kick the debounced skill reload. SkillStore owns the
-        // truth — we just nudge it to re-scan disk + markDirty any
-        // newly-discovered / modified / deleted skills it spots.
-        // Done synchronously here (cheap path check) so we don't lose
-        // the signal if the consumer queue is backed up.
-        if FakefsSkillPathCheck.batchTouchesSkills(events: events, minisBaseURL: minisBaseURL) {
-            SkillFilesystemNotifier.shared.notifyChanged()
+    private func scanSkills(_ root: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path),
+              let enumerator = fm.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+              ) else { return }
+        var count = 0
+        var latest: TimeInterval = 0
+        for case let file as URL in enumerator {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: file.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+            count += 1
+            if let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate {
+                latest = max(latest, mtime.timeIntervalSince1970)
+            }
+        }
+        let fp = (count, Int64(latest * 1_000_000_000))
+        if let old = skillsFingerprint {
+            if old != fp {
+                skillsFingerprint = fp
+                SkillFilesystemNotifier.shared.notifyChanged()
+            }
+        } else {
+            skillsFingerprint = fp
         }
     }
 }
 
-/// Helper sitting outside the actor so it can be called from the
-/// non-isolated installFakefsChangeHandler block.
-fileprivate enum FakefsSkillPathCheck {
-    static func batchTouchesSkills(events: [ISHFakefsChangeEvent], minisBaseURL: URL) -> Bool {
-        let guestPrefix = "/var/minis/skills"
-        // host APFS path looks like ".../MinisChat/minis/skills/..."
-        // — minisBaseURL = "<lib>/MinisChat/minis", so the host prefix
-        //   to check is "<minisBaseURL>/skills".
-        let hostPrefix = minisBaseURL.standardizedFileURL.path + "/skills"
-        for evt in events {
-            let p = evt.linuxPath
-            if p.hasPrefix(guestPrefix) { return true }
-            if p.hasPrefix(hostPrefix) { return true }
-            // /private prefix variant on iOS.
-            if hostPrefix.hasPrefix("/var/")
-                && p.hasPrefix("/private" + hostPrefix) { return true }
-        }
-        return false
-    }
+/// Install the host watcher once at app launch. The legacy kernel argument is
+/// accepted as an opaque object only so the pre-migration call site compiles;
+/// it is not used.
+func installSessionFileChangeTracker(kernel: Any) {
+    let installLogger = AppLogger(category: "SessionFileTracker")
+    installLogger.info("[SessionFileTracker] installing host-backed session file watcher")
+    HostMinisFilesystemWatcher.shared.start(
+        minisBaseURL: ChatStore.shared.minisBaseURL,
+        skillsURL: AIChatViewModel.minisSkillsPersistentDir
+    )
 }
 
 /// Marks "skills directory changed; rescan owed" and drains the flag
@@ -365,7 +437,7 @@ final class SkillFilesystemNotifier {
     static let shared = SkillFilesystemNotifier()
     private init() {}
 
-    /// True when at least one fakefs event touching /var/minis/skills/
+    /// True when at least one host filesystem event touching /var/minis/skills/
     /// has landed since the last successful drain. Caller-side drain
     /// triggers check this; rescan only runs when this is true.
     private var pendingRescan: Bool = false
@@ -386,7 +458,7 @@ final class SkillFilesystemNotifier {
 
     private func markDirty() {
         if !pendingRescan {
-            AppLogger(category: "SkillSync").info("[SkillSync] fakefs notifier → pendingRescan=true (waiting for idle drain)")
+            AppLogger(category: "SkillSync").info("[SkillSync] filesystem notifier → pendingRescan=true (waiting for idle drain)")
         }
         pendingRescan = true
         lastNotifyAt = Date()

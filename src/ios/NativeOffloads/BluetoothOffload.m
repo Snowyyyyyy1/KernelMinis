@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on CoreBluetooth and NativeOffloadUtils
+ * [OUTPUT]: provides apple-bluetooth command behavior, notify cancellation hook, legacy handler, and registration entry point
+ * [POS]: Objective-C implementation of the Bluetooth offload within NativeOffloads
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 //
 //  BluetoothOffload.m
 //  MinisApp
@@ -886,6 +892,16 @@ static void notify_sigint_handler(int sig) {
     atomic_store(&g_notify_sigint, 1);
 }
 
+/// Migration abort hook consumed by OffloadBridge. The legacy iSH transport
+/// relied on a real SIGINT; Swipterm host-command cancellation cannot deliver
+/// that signal, so the bridge invokes this hook instead. It only releases the
+/// notify wait loop; bounded scan/connect/read/write operations still run to
+/// their existing timeouts.
+bool bluetooth_abort_requested(int sig) {
+    notify_sigint_handler(sig);
+    return true;
+}
+
 static int cmd_notify(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
     NSString *uuidStr = noff_find_arg(argc, argv, "--uuid");
     NSString *serviceStr = noff_find_arg(argc, argv, "--service");
@@ -1062,7 +1078,7 @@ static int cmd_notify(int argc, char **argv, int stdout_fd, BOOL compact, BOOL q
 
 // MARK: - Main Handler
 
-static int bluetooth_handler(int argc, char **argv,
+int bluetooth_handler(int argc, char **argv,
                               int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

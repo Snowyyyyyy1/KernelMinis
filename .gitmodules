@@ -6,3 +6,6 @@
 	path = deps/proot
 	url = https://github.com/OpenMinis/proot.git
 	branch = master
+[submodule "kernelminis-engine"]
+	path = deps/kernelminis-engine
+	url = https://github.com/Snowyyyyyy1/kernelminis-engine.git

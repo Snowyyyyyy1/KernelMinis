@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "PlayerOffload.h"
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #import "NativeOffloadUtils.h"
@@ -275,7 +276,7 @@ static int cmd_list(int argc, char **argv, int stdout_fd, BOOL compact, BOOL qui
 
 // ── Main handler ──
 
-static int player_handler(int argc, char **argv,
+int player_handler(int argc, char **argv,
                            int stdin_fd, int stdout_fd, int stderr_fd) {
     @autoreleasepool {
         if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {

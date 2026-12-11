@@ -1,5 +1,11 @@
+/**
+ * [INPUT]: depends on FileToolIO, MinisHostShareResolver, MinisExternalMountStore, MountedFolderCoordinator, and the persistent host-share directories on AIChatViewModel
+ * [OUTPUT]: provides direct host-backed file_read/file_write/file_edit execution and minis:// URL conversion for AI tools
+ * [POS]: file-tool adapter for host-backed /var/minis paths; opaque ext4 guest paths are rejected rather than translated through fakefs data/
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 import Foundation
-import SQLite3
 import UIKit
 
 private let logger = AppLogger(category: "AIChatVM")
@@ -10,13 +16,11 @@ extension AIChatViewModel {
 
     // MARK: - File Tool Execution
     //
-    // iSH uses a fakefs format (SQLite meta.db + data/ directory).
-    // File content lives at data/<linux-path> and metadata (mode, uid, gid)
-    // lives in meta.db (tables: paths, stats).
-    //
-    // We read/write files directly via FileManager on the data/ directory,
-    // then ensure metadata exists in meta.db for new files. This avoids all
-    // shell escaping issues and is significantly faster than shell commands.
+    // Swipterm's ext4 root image is opaque to the host. Direct FileManager
+    // access is valid only for paths made host-backed by the execution mount
+    // contract: session buckets, global buckets, and active external mounts.
+    // Every other guest path returns nil here and must later use the guest
+    // file-system API when that facade seam is exposed.
 
     struct FileToolResult {
         let output: String
@@ -58,44 +62,57 @@ extension AIChatViewModel {
         )
     }
 
-    /// Snapshot all files under /var/minis/ with their modification dates.
+    /// Snapshot host-backed files represented by /var/minis. The Linux path is
+    /// a union of per-session buckets, global buckets, and external mounts, so
+    /// no single host root can be enumerated.
     func snapshotMinisFiles() -> [String: Date] {
-        let fm = FileManager.default
-        guard let hostBase = resolveHostPath(Self.minisLinuxBaseDir) else { return [:] }
-        guard fm.fileExists(atPath: hostBase.path) else { return [:] }
-        // Resolve symlinks (e.g. /var → /private/var) so path prefix stripping works reliably.
-        let resolvedBase = hostBase.resolvingSymlinksInPath().path
-
-        // Collect file URLs first in an autoreleasepool, then process.
-        // FileManager.enumerator can encounter stale entries when iSH modifies
-        // the filesystem concurrently — guard against nil / invalid URLs.
-        var fileURLs: [URL] = []
-        autoreleasepool {
-            guard let enumerator = fm.enumerator(at: hostBase,
-                                                 includingPropertiesForKeys: [.contentModificationDateKey],
-                                                 options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return }
-            while let obj = enumerator.nextObject() {
-                guard let fileURL = obj as? URL else { continue }
-                fileURLs.append(fileURL)
+        var result: [String: Date] = [:]
+        let sid = sessionId ?? fsSessionId
+        if let sid {
+            for bucket in MinisHostShareResolver.sessionBuckets.sorted() {
+                let root = Self.minisPersistentBase
+                    .appendingPathComponent(sid, isDirectory: true)
+                    .appendingPathComponent(bucket, isDirectory: true)
+                scanHostTree(root, linuxPrefix: "/var/minis/\(bucket)", into: &result)
             }
         }
+        let globals: [(String, URL)] = [
+            ("memory", Self.minisMemoryPersistentDir),
+            ("skills", Self.minisSkillsPersistentDir),
+            ("shared", Self.minisSharedPersistentDir),
+            ("mcp-servers", Self.minisMcpServersPersistentDir),
+        ]
+        for (bucket, root) in globals {
+            scanHostTree(root, linuxPrefix: "/var/minis/\(bucket)", into: &result)
+        }
+        for mount in MinisExternalMountStore.shared.snapshot() {
+            scanHostTree(URL(fileURLWithPath: mount.hostPath, isDirectory: true),
+                         linuxPrefix: mount.linuxDir,
+                         into: &result)
+        }
+        return result
+    }
 
-        var result: [String: Date] = [:]
-        result.reserveCapacity(fileURLs.count)
-        for fileURL in fileURLs {
+    private func scanHostTree(_ root: URL, linuxPrefix: String, into result: inout [String: Date]) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path) else { return }
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsPackageDescendants]
+        ) else { return }
+        for case let fileURL as URL in enumerator {
             autoreleasepool {
                 var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir) else { return }
-                if isDir.boolValue { return }
-
-                let resolvedFile = fileURL.resolvingSymlinksInPath().path
-                let relativePath = resolvedFile.replacingOccurrences(of: resolvedBase, with: "")
-                let linuxPath = Self.minisLinuxBaseDir + relativePath
+                guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir), !isDir.boolValue else { return }
+                var rel = fileURL.path.replacingOccurrences(of: root.path, with: "")
+                if rel.hasPrefix("/") { rel.removeFirst() }
+                guard !rel.isEmpty else { return }
+                let linuxPath = linuxPrefix + "/" + rel
                 let modDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date.distantPast
                 result[linuxPath] = modDate
             }
         }
-        return result
     }
 
     /// Resolve a minis:// URL string to a host filesystem URL.
@@ -115,7 +132,8 @@ extension AIChatViewModel {
         case "shared": base = Self.minisSharedPersistentDir
         case "mcp-servers": base = Self.minisMcpServersPersistentDir
         default:
-            guard let sid = fsSessionId else { return nil }
+            guard MinisHostShareResolver.sessionBuckets.contains(host),
+                  let sid = sessionId ?? fsSessionId else { return nil }
             base = Self.minisPersistentBase
                 .appendingPathComponent(sid, isDirectory: true)
                 .appendingPathComponent(host, isDirectory: true)
@@ -138,43 +156,18 @@ extension AIChatViewModel {
         return "minis://\(namespace)/\(encoded)"
     }
 
-    /// Resolve a Linux path for direct file reads (read_image, file_read, file_write).
-    /// For /var/minis/ paths, queries ISHExecutionCoordinator's active bind mount table
-    /// to get the actual host URL, avoiding races when mounts switch between concurrent sessions.
-    /// Falls back to resolveHostPath for non-/var/minis/ paths (e.g. /tmp, /root).
+    /// Resolve a path for direct host I/O. Only host-backed /var/minis paths
+    /// resolve. Opaque ext4 paths (/root, /tmp, /etc, ...) deliberately do not.
     func resolvePathForDirectRead(_ linuxPath: String) async -> URL? {
-        if linuxPath.hasPrefix("/var/minis/") || linuxPath == "/var/minis" {
-            if let resolved = await ISHExecutionCoordinator.shared.hostURL(for: linuxPath) {
-                let exists = FileManager.default.fileExists(atPath: resolved.path)
-                logger.notice("📂[RESOLVE] \(linuxPath) → \(resolved.path) exists=\(exists) sid=\(self.sessionId ?? "nil")")
-                if exists { return resolved }
-                // Mount table returned a stale path — fall through to session/rootfs fallbacks
-                logger.notice("📂[RESOLVE] stale mount entry, trying fallbacks…")
-            }
-            // Mount table has no entry — fall back to resolveMinisURL with self.sessionId
-            // [T-minisurl-wrong-active-session] This calls the INSTANCE
-            // overload above (String argument), which already scopes session
-            // hosts to self.sessionId — do not route it through the static
-            // resolver, whose activeSessionId fallback is the frontmost-UI
-            // session and wrong for background agent loops.
-            if let minisURL = linuxPathToMinisURL(linuxPath),
-               let resolved = resolveMinisURL(minisURL) {
-                let exists = FileManager.default.fileExists(atPath: resolved.path)
-                logger.notice("📂[RESOLVE-sessionFallback] \(linuxPath) → \(resolved.path) exists=\(exists) sid=\(self.sessionId ?? "nil")")
-                return resolved
-            }
-        }
-        let fallback = resolveHostPath(linuxPath)
-        let exists = fallback.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-        logger.notice("📂[RESOLVE-hostPath] \(linuxPath) → hostPath=\(fallback?.path ?? "nil") exists=\(exists)")
-        return fallback
+        let resolved = resolveHostPath(linuxPath)
+        let exists = resolved.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        logger.notice("📂[RESOLVE-hostshare] \(linuxPath) → \(resolved?.path ?? "nil") exists=\(exists) sid=\(self.sessionId ?? "nil")")
+        return resolved
     }
 
-    /// Resolve a minis:// URL or /var/minis/ Linux path for direct reads.
-    /// Unifies both URL schemes into a single async resolution path.
+    /// Resolve a minis:// URL or /var/minis/ Linux path for direct I/O.
     func resolveMinisPath(_ pathOrURL: String) async -> URL? {
         if pathOrURL.hasPrefix("minis://") {
-            // Convert minis:// URL to Linux path, then resolve via mount table
             guard let url = URL(string: pathOrURL), let host = url.host else { return nil }
             let subPath = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
             let linuxPath = "/var/minis/\(host)" + (subPath.isEmpty ? "" : "/\(subPath)")
@@ -183,90 +176,33 @@ extension AIChatViewModel {
         return await resolvePathForDirectRead(pathOrURL)
     }
 
-    /// Resolve a Linux path (e.g. /tmp/test.py) to the host URL under data/.
-    /// Returns nil for invalid paths.
+    /// Resolve the explicit host-share layout. External mounts are matched by
+    /// longest guest-path prefix before built-in buckets. Non-/var/minis guest
+    /// paths return nil because root.ext4 is opaque on the host.
     func resolveHostPath(_ linuxPath: String) -> URL? {
-        guard linuxPath.hasPrefix("/"), !linuxPath.contains("..") else { return nil }
-        // Strip leading / — fix_path() convention from iSH
-        let relative = String(linuxPath.dropFirst())
-        if relative.isEmpty {
-            return RootfsManager.shared.dataPath
-        }
-        return RootfsManager.shared.dataPath.appendingPathComponent(relative)
+        MinisHostShareResolver.hostURL(
+            forGuestPath: linuxPath,
+            sessionID: sessionId ?? fsSessionId,
+            sessionBase: Self.minisPersistentBase,
+            globalBucketURLs: [
+                "memory": Self.minisMemoryPersistentDir,
+                "skills": Self.minisSkillsPersistentDir,
+                "shared": Self.minisSharedPersistentDir,
+                "mcp-servers": Self.minisMcpServersPersistentDir,
+            ],
+            externalMounts: MinisExternalMountStore.shared.snapshot()
+        )
     }
 
-    /// Ensure a path exists in meta.db so iSH can see it.
-    /// SQLITE_TRANSIENT tells SQLite to copy blob data immediately.
-    private static let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    /// Transitional no-op kept only so callers owned by later migration tasks
+    /// compile while they are rewritten. Host-backed /var/minis files need no
+    /// meta.db registration, and opaque ext4 files must use the guest API.
+    @available(*, deprecated, message: "fakefs metadata registration was removed with the sparse root image")
+    func ensureFakefsMetadata(for linuxPath: String, isDirectory: Bool) {}
 
-    /// Bind a Linux path as a blob to a prepared statement parameter.
-    private func bindPathBlob(_ stmt: OpaquePointer, index: Int32, path: String) {
-        let utf8 = Array(path.utf8)
-        sqlite3_bind_blob(stmt, index, utf8, Int32(utf8.count), Self.SQLITE_TRANSIENT)
-    }
-
-    /// Creates entries in both `stats` and `paths` tables if missing.
-    func ensureFakefsMetadata(for linuxPath: String, isDirectory: Bool) {
-        let metaDBPath = RootfsManager.shared.rootfsPath.appendingPathComponent("meta.db").path
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(metaDBPath, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-              let db else { return }
-        defer { sqlite3_close(db) }
-
-        // Check if path already exists
-        var checkStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT inode FROM paths WHERE path = ?", -1, &checkStmt, nil) == SQLITE_OK,
-              let checkStmt else { return }
-        defer { sqlite3_finalize(checkStmt) }
-
-        bindPathBlob(checkStmt, index: 1, path: linuxPath)
-
-        if sqlite3_step(checkStmt) == SQLITE_ROW {
-            return // Already exists in meta.db
-        }
-
-        // Build 16-byte ish_stat blob: mode(u32) + uid(u32) + gid(u32) + rdev(u32)
-        // Regular file: S_IFREG | 0644 = 0o100644
-        // Directory:    S_IFDIR | 0755 = 0o040755
-        let mode: UInt32 = isDirectory ? 0o040755 : 0o100644
-        var statBytes: [UInt8] = Array(repeating: 0, count: 16)
-        let leMode = mode.littleEndian
-        withUnsafeBytes(of: leMode) { src in
-            for i in 0..<4 { statBytes[i] = src[i] }
-        }
-
-        // Insert stat
-        var insertStatStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "INSERT INTO stats (stat) VALUES (?)", -1, &insertStatStmt, nil) == SQLITE_OK,
-              let insertStatStmt else { return }
-        defer { sqlite3_finalize(insertStatStmt) }
-
-        sqlite3_bind_blob(insertStatStmt, 1, statBytes, Int32(statBytes.count), Self.SQLITE_TRANSIENT)
-        guard sqlite3_step(insertStatStmt) == SQLITE_DONE else { return }
-
-        // Insert path with last_insert_rowid() as inode
-        var insertPathStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO paths (path, inode) VALUES (?, last_insert_rowid())", -1, &insertPathStmt, nil) == SQLITE_OK,
-              let insertPathStmt else { return }
-        defer { sqlite3_finalize(insertPathStmt) }
-
-        bindPathBlob(insertPathStmt, index: 1, path: linuxPath)
-        sqlite3_step(insertPathStmt)
-    }
-
-    /// Ensure all ancestor directories of a path exist in meta.db.
-    func ensureParentDirsInMetaDB(for linuxPath: String) {
-        var current = (linuxPath as NSString).deletingLastPathComponent
-        var dirs: [String] = []
-        while current != "/" && !current.isEmpty {
-            dirs.append(current)
-            current = (current as NSString).deletingLastPathComponent
-        }
-        // Create from root towards leaf
-        for dir in dirs.reversed() {
-            ensureFakefsMetadata(for: dir, isDirectory: true)
-        }
-    }
+    /// Transitional no-op; see ensureFakefsMetadata.
+    @available(*, deprecated, message: "fakefs metadata registration was removed with the sparse root image")
+    func ensureParentDirsInMetaDB(for linuxPath: String) {}
 
     /// Execute a file_read tool call via direct FileManager access.
     func executeFileRead(from json: String) async throws -> FileToolResult {
@@ -419,7 +355,7 @@ extension AIChatViewModel {
         return FileToolResult(output: output, success: true)
     }
 
-    /// Execute a file_write tool call via direct FileManager + meta.db update.
+    /// Execute a file_write tool call via direct host-share FileManager access.
     func executeFileWrite(from json: String) async throws -> FileToolResult {
         guard let data = json.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -456,71 +392,13 @@ extension AIChatViewModel {
             )
         }
 
-        // If the target is under /var/minis/mounts/ (user-mounted external
-        // folders bind-mounted by iSH), the mount table may not yet be
-        // populated for this session — `performMount` only runs lazily when
-        // the first shell command executes. Without this prime, `hostURL(for:)`
-        // returns nil and we fall back to `resolveHostPath` which writes to
-        // the fakefs data/ directory, silently diverging from the real host
-        // folder. Force a mount prime here so the lookup hits the real path.
-        if path.hasPrefix("/var/minis/mounts/"), let sid = self.sessionId {
-            #if DEBUG
-            let beforeSnap = await ISHExecutionCoordinator.shared.debugMountSnapshot()
-            print("[FileWrite] ensureMounted BEFORE sid=\(sid) mountedSid=\(beforeSnap.sessionId ?? "<nil>") mountedPaths.count=\(beforeSnap.paths.count) keys=\(Array(beforeSnap.paths.keys))")
-            #endif
-            await ISHExecutionCoordinator.shared.ensureMounted(for: sid)
-            #if DEBUG
-            let afterSnap = await ISHExecutionCoordinator.shared.debugMountSnapshot()
-            print("[FileWrite] ensureMounted AFTER sid=\(sid) mountedSid=\(afterSnap.sessionId ?? "<nil>") mountedPaths.count=\(afterSnap.paths.count) keys=\(Array(afterSnap.paths.keys))")
-            for (k, v) in afterSnap.paths {
-                print("[FileWrite]   mount[\(k)] -> \(v.path)")
-            }
-            #endif
-        } else {
-            #if DEBUG
-            if path.hasPrefix("/var/minis/mounts/") {
-                print("[FileWrite] ensureMounted SKIPPED path=\(path) — sessionId is nil")
-            }
-            #endif
-        }
-
-        // Write-specific resolution for /var/minis/mounts/ targets:
-        // `resolvePathForDirectRead` gates its mount-table result on
-        // `fileExists(resolved)` — fine for reads, wrong for writes because a
-        // brand-new file doesn't exist yet. That gate silently falls through
-        // to `resolveMinisURL` which returns a per-session fake path
-        // (`minisPersistentBase/<sid>/mounts/...`) that's not inside the
-        // fakefs `data/` dir, so the defense-in-depth check below also misses
-        // it and the write "succeeds" to a location nobody sees.
-        //
-        // For writes we want the mount-table URL even when the target file
-        // doesn't exist yet — the parent directory will be `mkdir -p`'d below,
-        // and the file will be created at the real host path (bind-mounted
-        // into iSH and visible in iOS Files).
-        let hostURL: URL?
-        if path.hasPrefix("/var/minis/mounts/") {
-            let mountURL = await ISHExecutionCoordinator.shared.hostURL(for: path)
-            #if DEBUG
-            print("[FileWrite] hostURL(for:\(path)) → \(mountURL?.path ?? "<nil>")")
-            #endif
-            if let mountURL {
-                hostURL = mountURL
-                logger.notice("📂[RESOLVE-write] \(path) → \(mountURL.path) (mount table, unconditional for writes)")
-                #if DEBUG
-                print("[FileWrite] using MOUNT-TABLE URL: \(mountURL.path)")
-                #endif
-            } else {
-                hostURL = await resolvePathForDirectRead(path)
-                #if DEBUG
-                print("[FileWrite] mount table miss, resolvePathForDirectRead → \(hostURL?.path ?? "<nil>")")
-                #endif
-            }
-        } else {
-            hostURL = await resolvePathForDirectRead(path)
-            #if DEBUG
-            print("[FileWrite] non-mounts path, resolvePathForDirectRead → \(hostURL?.path ?? "<nil>")")
-            #endif
-        }
+        // Write-specific resolution uses the active external-mount snapshot
+        // even when the leaf does not exist yet. If no external mount matches,
+        // resolution returns nil rather than falling back to a session shadow.
+        let hostURL = await resolvePathForDirectRead(path)
+        #if DEBUG
+        print("[FileWrite] host-share resolve → \(hostURL?.path ?? "<nil>")")
+        #endif
 
         guard let hostURL else {
             #if DEBUG
@@ -549,37 +427,6 @@ extension AIChatViewModel {
             return FileToolResult(output: "Error: Content is not valid UTF-8", success: false)
         }
 
-        // Defense-in-depth: if the Linux path is under /var/minis/mounts/ but
-        // the resolved hostURL landed anywhere other than the real external
-        // folder (the fakefs `data/var/minis/mounts/` shadow, or a per-session
-        // `minisPersistentBase/<sid>/mounts/` fallback path), the mount-table
-        // lookup missed and we'd be writing to an orphan file invisible to
-        // both iSH and the real host folder. Reject rather than silently
-        // "succeed".
-        if path.hasPrefix("/var/minis/mounts/") {
-            let resolvedPath = hostURL.standardizedFileURL.path
-            let fakefsMountsPrefix = RootfsManager.shared.dataPath
-                .appendingPathComponent("var/minis/mounts").standardizedFileURL.path
-            let sessionFallbackPrefix = Self.minisPersistentBase
-                .standardizedFileURL.path
-            #if DEBUG
-            print("[FileWrite] defenseCheck resolved=\(resolvedPath)")
-            print("[FileWrite] defenseCheck fakefsMountsPrefix=\(fakefsMountsPrefix)")
-            print("[FileWrite] defenseCheck sessionFallbackPrefix=\(sessionFallbackPrefix)")
-            print("[FileWrite] defenseCheck hitFakefs=\(resolvedPath.hasPrefix(fakefsMountsPrefix)) hitSessionFallback=\(resolvedPath.hasPrefix(sessionFallbackPrefix))")
-            #endif
-            if resolvedPath.hasPrefix(fakefsMountsPrefix)
-                || resolvedPath.hasPrefix(sessionFallbackPrefix) {
-                #if DEBUG
-                print("[FileWrite] ✗ DEFENSE REJECT path=\(path) resolved=\(resolvedPath)")
-                #endif
-                return FileToolResult(
-                    output: "Error: mount for \(path) is not active — the file would be written to an internal location invisible to both iSH and the real folder. Ensure the folder is mounted in Settings → Mount External Folders, then retry.",
-                    success: false
-                )
-            }
-        }
-
         // [T-filetool-io-offmain] Create the parent directory (if needed) and
         // write off the main thread with a timeout; an iCloud target is
         // written under file coordination. The directory is now created after
@@ -601,13 +448,6 @@ extension AIChatViewModel {
             #endif
             return FileToolResult(output: "Error writing \(path): \(error.localizedDescription)", success: false)
         }
-
-        // Ensure parent directories and file path exist in meta.db
-        if createDirs {
-            let parentLinux = (path as NSString).deletingLastPathComponent
-            ensureParentDirsInMetaDB(for: parentLinux)
-        }
-        ensureFakefsMetadata(for: path, isDirectory: false)
 
         let bytesWritten = contentData.count
         let action = appendMode ? "Appended" : "Wrote"
@@ -692,8 +532,6 @@ extension AIChatViewModel {
             }
             return FileToolResult(output: "Error editing \(path)", success: false)
         }
-
-        ensureFakefsMetadata(for: path, isDirectory: false)
 
         let replacements = replacementCount == 1 ? "1 replacement" : "\(replacementCount) replacements"
         var result = "Edited \(path) (\(replacements), \(bytes) bytes)"

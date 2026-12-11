@@ -10,7 +10,15 @@
 //  Mirrors Android's BrowserUseOffloadHandler.
 //
 
+/**
+ * [INPUT]: depends on NativeOffloadUtils JSON/argument helpers, Minis-Swift browser bridge methods, POSIX semaphores/fds, and the legacy native-offload registry
+ * [OUTPUT]: provides the minis-browser-use command parser, action JSON construction, explicit-session dispatch, exact invocation cancellation, timeout handling, and legacy registration
+ * [POS]: the browser-use critical offload implementation within NativeOffloads; CriticalOffloadMigration rewrites cookie paths and supplies explicit identity
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 #import <Foundation/Foundation.h>
+#import "BrowserUseOffload.h"
 #import "NativeOffloadUtils.h"
 #include "kernel/native_offload.h"
 #include <unistd.h>
@@ -279,8 +287,11 @@ static NSDictionary *buildInputJson(int argc, char **argv, NSString **errOut) {
 
 // ── Handler ──
 
-static int browser_use_handler(int argc, char **argv,
-                               int stdin_fd, int stdout_fd, int stderr_fd) {
+static int browser_use_handler_impl(int argc, char **argv,
+                                    int stdin_fd, int stdout_fd, int stderr_fd,
+                                    NSString *callerSessionID,
+                                    BOOL useExplicitSession,
+                                    BrowserUseOffloadCancellationCheck cancellationCheck) {
     // Bare invocation → show the full help so users discover the command.
     if (argc <= 1 ||
         noff_has_flag(argc, argv, "--help") ||
@@ -322,16 +333,50 @@ static int browser_use_handler(int argc, char **argv,
     // the session id is process-wide and most commands name no tab.
     // [T-browser-pool-caller-session] Which chat issued this command, read on
     // this guest thread: the bridge picks THAT chat's tab pool.
-    uint64_t invocation = [BrowserUseOffloadBridge executeWithJson:jsonStr
-                                  withBase64:withBase64
-                                   fsContext:noff_current_fs_context()
-                                  completion:^(NSDictionary *data) {
-        resultDict = data;
-        dispatch_semaphore_signal(sem);
-    }];
+    uint64_t invocation;
+    if (useExplicitSession) {
+        invocation = [BrowserUseOffloadBridge executeWithJson:jsonStr
+                                                 withBase64:withBase64
+                                            callerSessionId:callerSessionID
+                                                 completion:^(NSDictionary *data) {
+            resultDict = data;
+            dispatch_semaphore_signal(sem);
+        }];
+    } else {
+        invocation = [BrowserUseOffloadBridge executeWithJson:jsonStr
+                                                 withBase64:withBase64
+                                                  fsContext:noff_current_fs_context()
+                                                 completion:^(NSDictionary *data) {
+            resultDict = data;
+            dispatch_semaphore_signal(sem);
+        }];
+    }
+
     // Navigation alone allows up to 30s; screenshot + snapshot can add more.
-    // Give the bridge a generous window.
-    long waitErr = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC));
+    // Poll in small slices so an explicit migration cancellation can reclaim
+    // this invocation instead of waiting for the full 90s compatibility timeout.
+    const int64_t sliceNs = 50 * (NSEC_PER_SEC / 1000);
+    const int64_t timeoutNs = 90 * NSEC_PER_SEC;
+    int64_t waitedNs = 0;
+    long waitErr = 1;
+    BOOL migrationCancelled = NO;
+    while (waitedNs < timeoutNs) {
+        if (cancellationCheck && cancellationCheck()) {
+            migrationCancelled = YES;
+            break;
+        }
+        waitErr = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, sliceNs));
+        if (waitErr == 0) break;
+        waitedNs += sliceNs;
+    }
+    if (migrationCancelled) {
+        [BrowserUseOffloadBridge cancelAndReclaimWithInvocation:invocation];
+        NSDictionary *err = noff_json_error(TOOL_NAME, @"execute",
+                                            NOFF_ERR_INTERNAL_ERROR,
+                                            @"browser action cancelled");
+        noff_emit_json(stdout_fd, err, compact, quiet);
+        return 130;
+    }
     if (waitErr != 0 || resultDict == nil) {
         // [T-browser-cli-timeout-reclaim] OpenMinis#245. Giving up here used
         // to leave the action running natively. It kept holding the tab's
@@ -364,6 +409,21 @@ static int browser_use_handler(int argc, char **argv,
         noff_emit_json(stdout_fd, err, compact, quiet);
         return NOFF_EXIT_ERROR;
     }
+}
+
+int browser_use_handler_explicit_session(int argc, char **argv,
+                                         int stdin_fd, int stdout_fd, int stderr_fd,
+                                         const char *caller_session_id,
+                                         BrowserUseOffloadCancellationCheck cancellation_check) {
+    NSString *sid = caller_session_id ? [NSString stringWithUTF8String:caller_session_id] : nil;
+    return browser_use_handler_impl(argc, argv, stdin_fd, stdout_fd, stderr_fd,
+                                    sid, YES, cancellation_check);
+}
+
+int browser_use_handler(int argc, char **argv,
+                        int stdin_fd, int stdout_fd, int stderr_fd) {
+    return browser_use_handler_impl(argc, argv, stdin_fd, stdout_fd, stderr_fd,
+                                    nil, NO, nil);
 }
 
 void browser_use_offload_register(void) {

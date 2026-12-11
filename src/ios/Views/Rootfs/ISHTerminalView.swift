@@ -2,7 +2,7 @@
 //  ISHTerminalView.swift
 //  MinisApp
 //
-//  Terminal view for iSH shell interaction
+//  Terminal view for Linux shell interaction
 //
 
 import SwiftUI
@@ -189,234 +189,167 @@ struct ISHTerminalView: View {
 
 // MARK: - View Model
 
+private final class Stage1TerminalOutputBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pendingData = Data()
+
+    /// Returns true when this chunk transitioned the buffer from empty to
+    /// non-empty and therefore needs one main-queue drain block.
+    func append(_ chunk: Data) -> Bool {
+        lock.lock()
+        let wasEmpty = pendingData.isEmpty
+        pendingData.append(chunk)
+        lock.unlock()
+        return wasEmpty
+    }
+
+    func drain() -> Data {
+        lock.lock()
+        let drained = pendingData
+        pendingData.removeAll(keepingCapacity: true)
+        lock.unlock()
+        return drained
+    }
+}
+
 class ISHTerminalViewModel: ObservableObject {
     let emulator = TerminalEmulator()
     private let logger = AppLogger(category: "ISHTerminalViewModel")
 
     private var isShellStarted = false
-
-    /// Monotonic token used to detect whether the currently installed global
-    /// outputCallback still belongs to this VM instance. See `installedCallbackGeneration`.
-    private static var generationCounter: Int = 0
-    private static let generationLock = NSLock()
-    private static var currentOwnerGeneration: Int = 0
-    /// The generation this VM installed when it last called setupOutputCallback.
-    /// Used by deinit to avoid clobbering a newer VM's callback during async teardown.
-    private var myGeneration: Int = 0
+    private let terminalStateLock = NSLock()
+    private var terminalIO: Stage1ExecutionTerminalIO?
+    private var outputPumpTask: Task<Void, Never>?
+    private var pendingInput = Data()
+    private var currentColumns = 80
+    private var currentRows = 24
 
     init() {
-        // NOTE: Do NOT install outputCallback here. On iOS 16, SwiftUI may init
-        // a provisional @StateObject that it later discards (e.g. during a
-        // fullScreenCover body re-evaluation). If we captured self in the C
-        // callback here, the captured [weak self] goes nil once SwiftUI drops
-        // the provisional VM, and all TTY output is silently discarded — the
-        // terminal stays black forever. Install from startShell() (onAppear)
-        // instead, by which point @StateObject has committed to storage.
-    }
-
-    deinit {
-        // Only clear the global callback if WE are the current owner. A newer
-        // VM may have taken ownership already — in that case clearing it would
-        // strand the new VM with no callback and cause the "second open hangs"
-        // bug. Swift ARC runs deinit asynchronously, so it is common for an
-        // old VM's deinit to land AFTER a new VM has already installed its
-        // own callback in startShell().
-        Self.generationLock.lock()
-        let owner = Self.currentOwnerGeneration
-        Self.generationLock.unlock()
-        if owner == myGeneration && myGeneration != 0 {
-            ISHKernel.shared.outputCallback = nil
-        }
-    }
-
-    private func setupOutputCallback() {
-        // Capture the emulator strongly — NOT self. The closure stays valid
-        // independent of VM lifetime; deinit clears it only if we still own
-        // the global slot.
-        let emulator = self.emulator
-        Self.generationLock.lock()
-        Self.generationCounter += 1
-        let gen = Self.generationCounter
-        Self.currentOwnerGeneration = gen
-        Self.generationLock.unlock()
-        myGeneration = gen
-
-        // Coalesce TTY output bursts. ISHKernel fires outputCallback thousands
-        // of times per millisecond with tiny (4–24 byte) chunks during commands
-        // like `ls`. Dispatching each chunk to the main queue floods it and
-        // starves touch/keyboard events. Instead: append to a pending buffer
-        // under a lock, and schedule a single main.async only on the
-        // empty→non-empty transition. The main block drains whatever has
-        // accumulated by the time it runs — typically the entire burst.
-        let pendingLock = NSLock()
-        var pendingData = Data()
-        ISHKernel.shared.outputCallback = { (data: Data) in
-            pendingLock.lock()
-            let wasEmpty = pendingData.isEmpty
-            pendingData.append(data)
-            pendingLock.unlock()
-            guard wasEmpty else { return }
-            DispatchQueue.main.async {
-                pendingLock.lock()
-                let drained = pendingData
-                pendingData.removeAll(keepingCapacity: true)
-                pendingLock.unlock()
-                guard !drained.isEmpty else { return }
-                emulator.feed(drained)
-            }
-        }
-        // Wire up the terminal → TTY response path so the emulator can reply
-        // to queries like DSR (ESC[6n → ESC[row;colR). Without this, programs
-        // that query cursor position (e.g. Go's survey library used by gh) will
-        // block forever waiting for the response.
         emulator.onResponse = { [weak self] data in
             self?.sendInput(data)
         }
     }
 
-    func startShell(sessionId: String? = nil, initCommand: String? = nil) {
-        // Always (re)install the output callback first. This is safe to call
-        // multiple times — each call overwrites the previous global closure.
-        // Doing it here instead of in init() avoids the iOS 16 @StateObject
-        // churn problem where a provisional VM installs a callback that
-        // immediately becomes orphaned when SwiftUI discards the VM.
-        setupOutputCallback()
+    deinit {
+        outputPumpTask?.cancel()
+        terminalStateLock.lock()
+        let terminal = terminalIO
+        terminalStateLock.unlock()
+        terminal?.close()
+    }
 
+    func startShell(sessionId: String? = nil, initCommand: String? = nil) {
         guard !isShellStarted else { return }
         isShellStarted = true
 
         let totalStart = CFAbsoluteTimeGetCurrent()
-        var stepStart = totalStart
-
-        // [T-rootfs-reset-terminal-crash] If the rootfs was reset while the
-        // kernel was already booted this session, the kernel's fakefs is mounted
-        // against a deleted data/ + meta.db tree. It cannot be re-mounted or
-        // un-booted in-process (become_first_process() is irreversible), so
-        // reusing it here — the isBooted branch below skips install+boot — drives
-        // executeCommand against freed/deleted state and crashes. Refuse to start
-        // and tell the user to relaunch, which triggers a fresh install+boot.
-        if ISHKernel.shared.isBooted && RootfsManager.shared.didResetWhileBooted {
-            isShellStarted = false
-            logger.warning("[StartShell] rootfs was reset this session; refusing to reuse stale kernel mount")
-            let msg = "\r\n" + AppLocalized("The Linux environment was reset. Please restart the app to reinstall it before using the terminal.") + "\r\n"
-            if let data = msg.data(using: .utf8) {
-                emulator.feed(data)
-            }
-            return
-        }
-
-        // Boot kernel if needed
-        if !ISHKernel.shared.isBooted {
+        Task.detached { [weak self] in
+            guard let self else { return }
             do {
-                stepStart = CFAbsoluteTimeGetCurrent()
-                try RootfsManager.shared.installIfNeeded()
-                logger.info("[StartShell] installIfNeeded: \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent() - stepStart) * 1000))ms")
-            } catch {
-                let msg = "Failed to install rootfs: \(error.localizedDescription)\r\n"
-                if let data = msg.data(using: .utf8) {
-                    emulator.feed(data)
+                let driver = try Stage1ExecutionRuntimeLocator.driver()
+                try await Stage1ExecutionRuntimeLocator.ensureRuntime()
+                if let sid = sessionId {
+                    try await driver.backend.prepareSession(sid)
                 }
-                return
-            }
 
-            stepStart = CFAbsoluteTimeGetCurrent()
-            let rootPath = RootfsManager.shared.rootfsPath.path
-            let err = ISHKernel.shared.boot(withRootPath: rootPath)
-            logger.info("[StartShell] boot: \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent() - stepStart) * 1000))ms")
-            if err < 0 {
-                let msg = "Failed to boot kernel: \(err)\r\n"
-                if let data = msg.data(using: .utf8) {
-                    emulator.feed(data)
+                // The driver owns the session-helper wrapper. This caller
+                // passes the compatibility environment explicitly and never
+                // writes global kernel environment state.
+                let customEnv = await MainActor.run { EnvVarStore.shared.allAsDict() }
+                let environment = Stage1ExecutionEnvironment.mergingCustom(customEnv)
+                let size = self.terminalSizeSnapshot()
+                let terminal: Stage1ExecutionTerminalIO
+                if let sessionId {
+                    let context = ExecutionContext(
+                        sessionID: sessionId,
+                        ownerID: nil,
+                        workingDirectory: AIChatViewModel.minisLinuxBaseDir,
+                        environment: environment
+                    )
+                    terminal = try await driver.openTerminal(
+                        context: context,
+                        columns: size.columns,
+                        rows: size.rows
+                    )
+                } else {
+                    terminal = try await driver.openSystemTerminal(
+                        workingDirectory: "/root",
+                        environment: environment,
+                        columns: size.columns,
+                        rows: size.rows
+                    )
                 }
-                return
-            }
-        } else {
-            logger.info("[StartShell] kernel already booted, skipping install+boot")
-        }
-
-        stepStart = CFAbsoluteTimeGetCurrent()
-        RootfsManager.shared.applyDefaultMountOverlay()
-        logger.info("[StartShell] applyDefaultMountOverlay: \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent() - stepStart) * 1000))ms")
-
-        Task { @MainActor in MirrorSpeedTestViewModel.shared.autoDetectOnceIfNeeded() }
-
-        // Mount /var/minis/* for this session BEFORE starting the shell — the
-        // shell must see the mounts — but do it ASYNCHRONOUSLY.
-        //
-        // [T-terminal-mount-watchdog-crash] This used to block the main thread
-        // on a DispatchSemaphore until the mount finished. `mountForSession` is
-        // isolated to the `ISHExecutionCoordinator` actor and ends up taking
-        // iSH's global `pids_lock`, so any guest process holding that lock
-        // stalls the wait — and this runs from `.onAppear`, inside a
-        // CATransaction commit. Field crash 2026-08-23 20:11: one hung
-        // `ssh` left a parent in `do_wait` re-acquiring `pids_lock` every
-        // second, `startShell` never got past this line, and the scene-update
-        // watchdog killed the app after 10s (0x8BADF00D, 9% CPU — pure block,
-        // not a busy loop).
-        //
-        // Nothing about this needs the main thread to wait. Returning lets the
-        // frame commit; the rest of the startup resumes on the main actor once
-        // the mount lands. If the kernel is wedged the terminal simply does not
-        // open — which is a bad screen, not a terminated app.
-        if let sid = sessionId {
-            let mountStart = CFAbsoluteTimeGetCurrent()
-            logger.info("[StartShell] mountForSession dispatched (async) for \(sid)")
-            Task.detached { [weak self] in
-                await ISHExecutionCoordinator.shared.mountForSession(sid)
                 await MainActor.run {
-                    guard let self else { return }
-                    self.logger.info("[StartShell] mountForSession: \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent() - mountStart) * 1000))ms")
-                    self.finishStartShell(totalStart: totalStart,
-                                          sessionId: sessionId,
-                                          initCommand: initCommand)
+                    self.installTerminal(terminal)
+                    self.finishStartShell(
+                        totalStart: totalStart,
+                        sessionId: sessionId,
+                        initCommand: initCommand
+                    )
+                }
+            } catch {
+                await MainActor.run {
+                    self.failStartShell(error)
                 }
             }
-            return
         }
-
-        finishStartShell(totalStart: totalStart, sessionId: sessionId, initCommand: initCommand)
     }
 
-    /// The half of `startShell` that must run AFTER the session mount is in
-    /// place: env vars, the login shell itself, and the initial input.
-    ///
-    /// [T-terminal-mount-watchdog-crash] Split out so the mount can be awaited
-    /// instead of blocked on.
-    ///
-    /// Callers must be on the main thread: both entry points satisfy that —
-    /// `startShell` runs from `.onAppear`, and the async path hops through
-    /// `MainActor.run` first. Not annotated `@MainActor` because the enclosing
-    /// class is not, and annotating just this method would make the
-    /// synchronous call from `startShell` illegal.
+    private func terminalSizeSnapshot() -> (columns: Int, rows: Int) {
+        terminalStateLock.lock()
+        defer { terminalStateLock.unlock() }
+        return (currentColumns, currentRows)
+    }
+
+    /// Install the opened terminal, start its output pump, then flush input
+    /// typed while boot/open was in flight. The flush deliberately precedes
+    /// the automatic cd/init-command input below, preserving user typing order.
+    private func installTerminal(_ terminal: Stage1ExecutionTerminalIO) {
+        terminalStateLock.lock()
+        terminalIO = terminal
+        let buffered = pendingInput
+        pendingInput.removeAll()
+        terminalStateLock.unlock()
+
+        startOutputPump(terminal)
+        let size = terminalSizeSnapshot()
+        terminal.resize(size.columns, size.rows)
+        if !buffered.isEmpty {
+            writeToTerminal(terminal, data: buffered)
+        }
+    }
+
+    private func failStartShell(_ error: Error) {
+        isShellStarted = false
+        let msg = "Failed to start shell: \(error.localizedDescription)\r\n"
+        if let data = msg.data(using: .utf8) {
+            emulator.feed(data)
+        }
+        logger.error("[StartShell] failed: \(error.localizedDescription)")
+    }
+
+    private func startOutputPump(_ terminal: Stage1ExecutionTerminalIO) {
+        outputPumpTask?.cancel()
+        let emulator = self.emulator
+        let buffer = Stage1TerminalOutputBuffer()
+        outputPumpTask = Task.detached {
+            for await chunk in terminal.output {
+                guard buffer.append(chunk) else { continue }
+                DispatchQueue.main.async {
+                    let drained = buffer.drain()
+                    guard !drained.isEmpty else { return }
+                    emulator.feed(drained)
+                }
+            }
+        }
+    }
+
+    /// The half of startup that runs after `openTerminal` returns. There is
+    /// no global kernel output callback or environment slot in the Swipterm
+    /// path; the terminal instance is already session-scoped by this point.
     private func finishStartShell(totalStart: CFAbsoluteTime,
                                   sessionId: String?,
                                   initCommand: String?) {
-        var stepStart = CFAbsoluteTimeGetCurrent()
-
-        // Inject user-defined environment variables
-        stepStart = CFAbsoluteTimeGetCurrent()
-        let customEnv = EnvVarStore.shared.allAsDict()
-        // [T-envvar-disable] Always assign, even when empty. With the old
-        // `if !customEnv.isEmpty` guard, deleting or disabling the last
-        // variable left the kernel holding the previous environment, so the
-        // next terminal still received the variables the user turned off.
-        ISHKernel.shared.customEnvironment = customEnv
-        logger.info("[StartShell] envVars: \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent() - stepStart) * 1000))ms (\(customEnv.count) vars)")
-
-        // Start shell
-        stepStart = CFAbsoluteTimeGetCurrent()
-        // Start as login shell (-l) so /etc/profile and /etc/profile.d/*.sh
-        // are sourced, enabling command history and line editing.
-        let err = ISHKernel.shared.executeCommand(["/bin/sh", "-l"])
-        logger.info("[StartShell] executeCommand(/bin/sh -l): \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent() - stepStart) * 1000))ms")
-        if err < 0 {
-            let msg = "Failed to start shell: \(err)\r\n"
-            if let data = msg.data(using: .utf8) {
-                emulator.feed(data)
-            }
-            return
-        }
-
         logger.info("[StartShell] TOTAL: \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent() - totalStart) * 1000))ms (sessionId=\(sessionId ?? "nil"))")
 
         // If opened from a session, cd to the session's shared directory
@@ -444,17 +377,41 @@ class ISHTerminalViewModel: ObservableObject {
         }
     }
 
-    /// Serial queue for sending input to the kernel TTY.
-    /// tty_input() acquires a pthread mutex that can block when the kernel is busy,
-    /// so we must never call it on the main thread.
+    /// Serial queue for terminal writes. The facade write is async, so each
+    /// block waits for completion here rather than letting concurrent Tasks
+    /// reorder user input. Blocking this private queue mirrors the old tty
+    /// input backpressure boundary without touching the main thread.
     private let inputQueue = DispatchQueue(label: "com.openminis.terminal.input")
 
     func sendInput(_ data: Data) {
         let tEnq = TerminalRedrawLog.nowMs()
         let size = data.count
+        terminalStateLock.lock()
+        let terminal = terminalIO
+        if terminal == nil && isShellStarted {
+            pendingInput.append(data)
+        }
+        terminalStateLock.unlock()
+        guard let terminal else { return }
+        writeToTerminal(terminal, data: data, enqueuedAt: tEnq, byteCount: size)
+    }
+
+    private func writeToTerminal(
+        _ terminal: Stage1ExecutionTerminalIO,
+        data: Data,
+        enqueuedAt: Double? = nil,
+        byteCount: Int? = nil
+    ) {
+        let tEnq = enqueuedAt ?? TerminalRedrawLog.nowMs()
+        let size = byteCount ?? data.count
         inputQueue.async {
             let tDeq = TerminalRedrawLog.nowMs()
-            ISHKernel.shared.sendInput(data)
+            let completed = DispatchSemaphore(value: 0)
+            Task {
+                await terminal.write(data)
+                completed.signal()
+            }
+            completed.wait()
             let tWrite = TerminalRedrawLog.nowMs()
             TerminalRedrawLog.log(String(format: "sendInput bytes=%d enq->deq=%.1fms write=%.1fms",
                 size, tDeq - tEnq, tWrite - tDeq))
@@ -472,7 +429,12 @@ class ISHTerminalViewModel: ObservableObject {
 
     func handleResize(cols: Int, rows: Int) {
         emulator.resize(cols: cols, rows: rows)
-        ISHKernel.shared.setTerminalSize(Int32(cols), rows: Int32(rows))
+        terminalStateLock.lock()
+        currentColumns = cols
+        currentRows = rows
+        let terminal = terminalIO
+        terminalStateLock.unlock()
+        terminal?.resize(cols, rows)
     }
 }
 

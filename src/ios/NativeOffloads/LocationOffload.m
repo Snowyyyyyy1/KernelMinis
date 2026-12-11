@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "LocationOffload.h"
 #import <CoreLocation/CoreLocation.h>
 #import "NativeOffloadUtils.h"
 #import "CoordinateUtils.h"
@@ -276,7 +277,7 @@ static int cmd_forward(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL
     return NOFF_EXIT_SUCCESS;
 }
 
-static int location_handler(int argc, char **argv,
+int location_handler(int argc, char **argv,
                               int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

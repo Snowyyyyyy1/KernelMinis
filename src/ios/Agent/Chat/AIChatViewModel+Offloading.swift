@@ -895,315 +895,65 @@ extension AIChatViewModel {
         logger.info("Migrated offloads for session \(sid) to new minis path")
     }
 
-    /// Bind-mount a session's minis directories into iSH-visible /var/minis/.
-    /// Delegates to ISHExecutionCoordinator for serialized mount management.
+    /// Prepare the host-backed buckets for a session and hand session
+    /// preparation to the execution facade. The guest `/var/minis` view is
+    /// now produced by hidden virtiofs roots plus `minis-session-exec`; no
+    /// fakefs symlink tree is created here.
     func mountMinis(for sid: String) {
-        // Always ensure symlinks exist in data/ for the file browser,
-        // even when the iSH kernel isn't booted yet.
-        ensureMinisSymlinks(for: sid)
-        Task { await ISHExecutionCoordinator.shared.mountForSession(sid) }
-    }
-
-    /// [T-ish-container-identity GH#99] One-shot per launch: detect an iOS
-    /// data-container migration (the UUID rotates on EVERY app update /
-    /// reinstall; contents migrate). All /var/minis symlinks carry absolute
-    /// paths from the previous container, so right after an update — before
-    /// the first session mounts and re-points them — the shell sees dangling
-    /// links / empty dirs, which users read as data loss. Log the migration
-    /// explicitly so that window is diagnosable from the log alone.
-    private static var containerMigrationChecked = false
-    private static func noteContainerMigrationIfNeeded() {
-        guard !containerMigrationChecked else { return }
-        containerMigrationChecked = true
-        let current = URL(fileURLWithPath: NSHomeDirectory()).lastPathComponent
-        let key = "lastKnownDataContainerUUID"
-        let previous = UserDefaults.standard.string(forKey: key)
-        if let previous, previous != current {
-            AppLogger(category: "MinisSymlink").warning("[MinisSymlink] Data container migrated \(previous.prefix(8))… → \(current.prefix(8))… (normal after an app update; contents were migrated by iOS). Session symlinks will be re-pointed as sessions mount.")
-        }
-        if previous != current {
-            UserDefaults.standard.set(current, forKey: key)
-        }
-    }
-
-    /// Create symlinks in the fakefs data/ directory so the file browser
-    /// can access minis directories without requiring the iSH kernel to be booted.
-    /// [T-minis-symlink-placeholder-dir issue #380] Remove a real directory that
-    /// is squatting where a symlink belongs, escalating until it is gone.
-    ///
-    /// `/var/minis/mcp-servers` and its siblings are symlinks into the App Group.
-    /// When a guest process wins the race and creates a plain directory there
-    /// (the guest CLI used to `mkdir -p` it unconditionally), the host's App Group
-    /// becomes unreachable from the sandbox: the app writes an OAuth bridge file
-    /// the guest can never read. Clearing the squatter is what restores the link,
-    /// so a silent failure here is not acceptable.
-    ///
-    /// Ladder, cheapest first:
-    ///   1. `removeItem` — succeeds for an empty or fully-owned directory.
-    ///   2. Delete the remaining children individually, then `rmdir`. This is the
-    ///      case a plain remove loses to: one undeletable child aborts the whole
-    ///      recursive delete, and the caller is left with a directory it believes
-    ///      it removed.
-    ///
-    /// Returns true when the path is clear (or was never there). `nonisolated` +
-    /// `static` so a test can drive it against a real temporary directory.
-    nonisolated static func forceRemovePlaceholderDirectory(
-        at path: URL, logger: AppLogger, label: String
-    ) -> Bool {
-        let fm = FileManager.default
-        if (try? fm.removeItem(at: path)) != nil { return true }
-
-        // Second pass: clear children one by one so a single stubborn entry
-        // cannot abort the whole delete, then drop the directory itself.
-        var failedChildren = 0
-        if let contents = try? fm.contentsOfDirectory(at: path, includingPropertiesForKeys: nil) {
-            for child in contents {
-                do { try fm.removeItem(at: child) } catch {
-                    failedChildren += 1
-                    logger.error("[MinisSymlink] \(label): cannot delete \(child.lastPathComponent): \(error.localizedDescription)")
-                }
-            }
-        }
-        if rmdir(path.path) == 0 {
-            logger.info("[MinisSymlink] \(label): placeholder dir cleared via rmdir after emptying it")
-            return true
-        }
-
-        // Still there. Report why, including whether children blocked it.
-        var buf = stat()
-        if lstat(path.path, &buf) != 0 { return true }   // vanished under us — fine
-        logger.error("[MinisSymlink] \(label): rmdir failed (errno=\(errno), undeletable children=\(failedChildren))")
-        return false
-    }
-
-    private func ensureMinisSymlinks(for sid: String) {
-        let fm = FileManager.default
-        let dataPath = RootfsManager.shared.dataPath
-        Self.noteContainerMigrationIfNeeded()
-
-        // Ensure /var/minis/ exists in data/
-        let minisDataDir = dataPath.appendingPathComponent("var/minis")
-        try? fm.createDirectory(at: minisDataDir, withIntermediateDirectories: true)
-
-        let mappings: [(persistDir: URL, linuxDir: String)] = [
-            (Self.minisOffloadsPersistentDir(for: sid), Self.minisOffloadsLinuxDir),
-            (Self.minisAttachmentsPersistentDir(for: sid), Self.minisAttachmentsLinuxDir),
-            (Self.minisWorkspacePersistentDir(for: sid), Self.minisWorkspaceLinuxDir),
-            (Self.minisBrowserPersistentDir(for: sid), Self.minisBrowserLinuxDir),
-            (Self.minisMemoryPersistentDir, Self.minisMemoryLinuxDir),
-            (Self.minisSkillsPersistentDir, Self.minisSkillsLinuxDir),
-            (Self.minisSharedPersistentDir, Self.minisSharedLinuxDir),
-            (Self.minisMcpServersPersistentDir, Self.minisMcpServersLinuxDir),
-        ]
-
-        for (persistDir, linuxDir) in mappings {
-            try? fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
-            let hostPath = dataPath.appendingPathComponent(String(linuxDir.dropFirst()))
-
-            var lstatBuf = stat()
-            let exists = lstat(hostPath.path, &lstatBuf) == 0
-
-            if exists && (lstatBuf.st_mode & S_IFMT) == S_IFLNK {
-                // Already a symlink — check if target is correct.
-                // Use resolvingSymlinksInPath on both sides to normalize aliases
-                // (e.g. GroupContainersAlias vs "Group Containers" on iOS).
-                let resolved = hostPath.resolvingSymlinksInPath().standardized.path
-                let expected = persistDir.resolvingSymlinksInPath().standardized.path
-                if resolved == expected { continue }
-                logger.info("[MinisSymlink] \(linuxDir): stale symlink (-> \(resolved), want \(expected)), replacing")
-                unlink(hostPath.path)
-            } else if exists && (lstatBuf.st_mode & S_IFMT) == S_IFDIR {
-                // Real directory found where a symlink should be.
-                // Migrate any existing content to the persistent directory,
-                // then remove the real directory so we can create a symlink.
-                // This handles the case where the directory was created before
-                // the persistent storage location changed (e.g. shared -> App Group).
-                var moved = 0, skipped = 0
-                if let contents = try? fm.contentsOfDirectory(at: hostPath, includingPropertiesForKeys: nil) {
-                    for item in contents {
-                        let dest = persistDir.appendingPathComponent(item.lastPathComponent)
-                        if !fm.fileExists(atPath: dest.path) {
-                            do {
-                                try fm.moveItem(at: item, to: dest)
-                                moved += 1
-                            } catch {
-                                logger.error("[MinisSymlink] \(linuxDir): migrate FAILED for \(item.lastPathComponent): \(error.localizedDescription)")
-                            }
-                        } else {
-                            skipped += 1
-                        }
-                    }
-                }
-                logger.info("[MinisSymlink] \(linuxDir): real dir -> persistDir migration, moved=\(moved) skipped(existing)=\(skipped)")
-
-                // [T-minis-symlink-placeholder-dir issue #380] The removal must
-                // actually succeed, or the symlink below cannot be created and the
-                // guest keeps reading a local empty directory that shadows the App
-                // Group — which is exactly how #380 presents: the host writes a
-                // bridge file the sandbox can never see.
-                //
-                // `try? removeItem` swallowed the failure, so a directory that
-                // still held un-migrated entries (a name collision above, or a file
-                // the move could not take) left a real dir in place and the next
-                // line failed too. Both errors were logged at different sites and
-                // read as unrelated.
-                //
-                // Recovery ladder: plain remove, then clear whatever survived and
-                // rmdir the now-empty directory. Anything left after that is
-                // reported loudly rather than silently degrading.
-                if !Self.forceRemovePlaceholderDirectory(at: hostPath, logger: logger, label: linuxDir) {
-                    logger.error("[MinisSymlink] \(linuxDir): could not clear placeholder dir at \(hostPath.path) — guest will keep seeing a shadowed local dir")
-                    continue
-                }
-            } else if exists {
-                // Regular file — unexpected, remove
-                logger.info("[MinisSymlink] \(linuxDir): unexpected regular file at \(hostPath.path), removing")
-                unlink(hostPath.path)
-            }
-
-            // Create symlink
+        createSessionHostBuckets(for: sid)
+        Task {
             do {
-                try fm.createSymbolicLink(at: hostPath, withDestinationURL: persistDir)
-                logger.info("[MinisSymlink] \(linuxDir): symlink created -> \(persistDir.path)")
+                try await Stage1ExecutionRuntimeLocator.backend().prepareSession(sid)
             } catch {
-                // [issue #380] Read back what is actually there. "createSymbolicLink
-                // failed" alone does not say whether the path is now a stale dir, a
-                // file, or nothing — and that distinction is the whole diagnosis.
-                var after = stat()
-                let kind: String
-                if lstat(hostPath.path, &after) != 0 {
-                    kind = "nothing"
-                } else {
-                    switch after.st_mode & S_IFMT {
-                    case S_IFDIR: kind = "a real directory (guest is shadowed)"
-                    case S_IFLNK: kind = "a symlink"
-                    default: kind = "a regular file"
-                    }
-                }
-                logger.error("[MinisSymlink] \(linuxDir): createSymbolicLink FAILED: \(error.localizedDescription) — path now holds \(kind)")
+                logger.error("MOUNT prepareSession(\(sid)) failed: \(error.localizedDescription)")
             }
         }
-
-        // Ensure user-mounted external folders are symlinked too.
-        Self.refreshMountedFolderSymlinks()
     }
 
-    /// Create/refresh `/var/minis/mounts/<name>` symlinks for every entry in
-    /// `MountedFoldersManager`. Removes stale symlinks whose mounts were deleted.
-    ///
-    /// Called from:
-    ///   - `ensureMinisSymlinks` on each session mount
-    ///   - `MountedFoldersManager` after add/rename/remove
-    ///   - App launch after `activateAll`
-    ///
-    /// Safe to call before the iSH kernel is booted — writes only into `data/`.
-    ///
-    /// **Must not do filesystem work on the main thread.** A mount's resolved
-    /// `target` can be a network- or FileProvider-backed volume (SMB share,
-    /// iCloud Drive vault). Any path-resolving call on such a URL —
-    /// `resolvingSymlinksInPath()`, `appendingPathComponent` on a `file:` URL,
-    /// `resourceValues(forKeys:)` — becomes a `getattrlist(2)` that traps into
-    /// a synchronous XPC round-trip to the owning provider. When the volume is
-    /// slow or unreachable that parks the calling thread indefinitely; doing it
-    /// on the main thread from the launch `.onAppear` tripped the 10s
-    /// `scene-update` watchdog and iOS SIGKILLed the app (0x8BADF00D).
-    /// So: snapshot the manager state on the main actor (cheap dictionary
-    /// reads only), then do every filesystem touch on a detached task.
+    /// Create the same host-backed directories the legacy symlink path used
+    /// to create. This remains useful before boot because attachments and
+    /// tool outputs are written host-side before any guest command reads them.
+    private func createSessionHostBuckets(for sid: String) {
+        let directories = [
+            Self.minisOffloadsPersistentDir(for: sid),
+            Self.minisAttachmentsPersistentDir(for: sid),
+            Self.minisWorkspacePersistentDir(for: sid),
+            Self.minisBrowserPersistentDir(for: sid),
+            Self.minisMemoryPersistentDir,
+            Self.minisSkillsPersistentDir,
+            Self.minisSharedPersistentDir,
+            Self.minisMcpServersPersistentDir,
+        ]
+        for url in directories {
+            do {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            } catch {
+                logger.error("MOUNT host bucket creation failed at \(url.path): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Push the active security-scoped folder snapshot into the execution
+    /// backend. The legacy name remains so MinisApp and MountedFoldersManager
+    /// do not need a stage-1 signature change, but this no longer creates
+    /// fakefs symlinks: Swipterm reconciles real virtiofs external mounts.
     nonisolated static func refreshMountedFolderSymlinks() {
-        if Thread.isMainThread {
-            let snapshot = MainActor.assumeIsolated { mountedFolderSymlinkSnapshot() }
-            Task.detached(priority: .utility) {
-                performMountedFolderSymlinkRefresh(snapshot: snapshot)
-            }
-        } else {
-            Task.detached(priority: .utility) {
-                let snapshot = await MainActor.run { mountedFolderSymlinkSnapshot() }
-                performMountedFolderSymlinkRefresh(snapshot: snapshot)
+        Task {
+            do {
+                try await applyMountedFolderSnapshot()
+            } catch {
+                logger.error("MOUNT external snapshot apply failed: \(error.localizedDescription)")
             }
         }
     }
 
-    /// One mount's desired symlink state, captured on the main actor.
-    /// `target` is nil for entries that failed activation (stale bookmark,
-    /// permission denied, contents unavailable) — those get their leftover
-    /// symlink removed so FileBrowserView doesn't show a broken entry.
-    struct MountedFolderSymlinkSpec: Sendable {
-        let name: String
-        let targetPath: String?
-    }
-
-    /// Cheap main-actor snapshot: reads `entries` and the `activeURLs`
-    /// dictionary. Deliberately does **no** filesystem I/O — `url.path` is a
-    /// pure string accessor, unlike `resolvingSymlinksInPath()`.
-    @MainActor
-    private static func mountedFolderSymlinkSnapshot() -> [MountedFolderSymlinkSpec] {
-        let manager = MountedFoldersManager.shared
-        return manager.entries.map { entry in
-            MountedFolderSymlinkSpec(
-                name: entry.name,
-                targetPath: manager.resolvedURL(for: entry.id)?.path
-            )
+    /// Awaitable form used during runtime boot so the first command cannot
+    /// race external-mount reconciliation.
+    nonisolated static func applyMountedFolderSnapshot() async throws {
+        let mounts = MinisExternalMountStore.shared.snapshot().map {
+            ExternalMountSpec(linuxDir: $0.linuxDir, hostPath: $0.hostPath, readOnly: $0.readOnly)
         }
-    }
-
-    /// Reconcile `/var/minis/mounts/<name>` against `snapshot`. Runs entirely
-    /// off the main thread — see `refreshMountedFolderSymlinks` for why.
-    nonisolated private static func performMountedFolderSymlinkRefresh(
-        snapshot: [MountedFolderSymlinkSpec]
-    ) {
-        let fm = FileManager.default
-        let dataPath = RootfsManager.shared.dataPath
-        let mountsDir = dataPath.appendingPathComponent("var/minis/mounts", isDirectory: true)
-        try? fm.createDirectory(at: mountsDir, withIntermediateDirectories: true)
-
-        let desiredNames = Set(snapshot.map(\.name))
-
-        // 1. Remove symlinks for mounts that no longer exist.
-        if let existing = try? fm.contentsOfDirectory(atPath: mountsDir.path) {
-            for entry in existing where !desiredNames.contains(entry) {
-                let stalePath = mountsDir.appendingPathComponent(entry)
-                var buf = stat()
-                if lstat(stalePath.path, &buf) == 0,
-                   (buf.st_mode & S_IFMT) == S_IFLNK {
-                    unlink(stalePath.path)
-                }
-            }
-        }
-
-        // 2. Create or fix symlinks for active mounts.
-        for spec in snapshot {
-            let link = mountsDir.appendingPathComponent(spec.name)
-            guard let targetPath = spec.targetPath else {
-                // Inactive (stale/denied) — remove any leftover symlink so the
-                // user doesn't see a broken entry in FileBrowserView.
-                var buf = stat()
-                if lstat(link.path, &buf) == 0 { unlink(link.path) }
-                continue
-            }
-
-            var buf = stat()
-            let exists = lstat(link.path, &buf) == 0
-            if exists && (buf.st_mode & S_IFMT) == S_IFLNK {
-                // Compare the symlink's *stored* destination rather than
-                // resolving both sides. `destinationOfSymbolicLink` is a plain
-                // readlink(2) against the local fakefs — it never touches the
-                // mount's backing volume, so an unreachable SMB/FileProvider
-                // target can't stall us here. The previous
-                // `resolvingSymlinksInPath()` comparison on both sides was the
-                // watchdog-kill site. We write the link with `target.path`
-                // below, so a byte-equal destination means it's already correct.
-                let current = try? fm.destinationOfSymbolicLink(atPath: link.path)
-                if current == targetPath { continue }
-                unlink(link.path)
-            } else if exists {
-                // Non-symlink in the way — unexpected, remove.
-                unlink(link.path)
-            }
-            try? fm.createSymbolicLink(
-                atPath: link.path,
-                withDestinationPath: targetPath
-            )
-        }
+        try await Stage1ExecutionRuntimeLocator.backend().applyExternalMounts(mounts)
     }
 
     /// Save an attachment (image, media) to the session's persistent attachments directory.

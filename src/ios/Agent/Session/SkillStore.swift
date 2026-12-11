@@ -8,6 +8,13 @@
 //  official Anthropic skill format.
 //
 
+/**
+ * [INPUT]: depends on SQLite skills.db, ZIP/Compression helpers, and the canonical host-backed skills directory on AIChatViewModel
+ * [OUTPUT]: exports Skill and SkillStore lifecycle/import/sync APIs
+ * [POS]: canonical owner of the host-backed /var/minis/skills tree; no fakefs mirror or meta.db registration remains
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 import Foundation
 import SQLite3
 import Compression
@@ -102,10 +109,10 @@ final class SkillStore: ObservableObject {
         return library.appendingPathComponent("MinisChat/skills.db").path
     }
 
-    private var rootfsSkillsDir: URL {
-        let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return documents.appendingPathComponent("alpine-rootfs/data/var/minis/skills")
-    }
+    /// Transitional name retained while later migration workers rewrite their
+    /// callers. The sparse-image layout has only one canonical skills tree:
+    /// the persistent host-backed directory mounted at /var/minis/skills.
+    private var rootfsSkillsDir: URL { skillsDir }
 
     private init() {
         openDatabase()
@@ -619,7 +626,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                       version: parsed.version, importSource: source,
                       isEnabled: skill.isEnabled, installedAt: skill.installedAt, updatedAt: now)
 
-        // Sync to rootfs only if content changed
+        // Sync to canonical skills tree only if content changed
         if contentChanged {
             syncToRootfs(skill: skill, content: content)
         }
@@ -735,7 +742,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                       version: parsed.version, importSource: source,
                       isEnabled: skill.isEnabled, installedAt: skill.installedAt, updatedAt: updatedAt)
 
-        // Sync to rootfs
+        // Sync to canonical skills tree
         syncToRootfs(skill: skill, content: content)
 
         // Update in-memory list
@@ -898,13 +905,8 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             try fm.createDirectory(at: destFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             try entry.data.write(to: destFile)
 
-            let rootfsFile = rootfsDir.appendingPathComponent(relativePath)
-            try? fm.createDirectory(at: rootfsFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? entry.data.write(to: rootfsFile)
 
             let linuxPath = "/var/minis/skills/\(skill.id)/\(relativePath)"
-            ensureParentDirsInMetaDB(for: linuxPath)
-            ensureFakefsMetadata(for: linuxPath, isDirectory: false)
         }
 
         // Re-mark dirty after all bundled files are written so the sync cycle
@@ -1100,7 +1102,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     }
 
     /// Returns relative paths of all files inside the skill directory.
-    /// Merges files from both Library and rootfs directories.
+    /// Merges files from both the canonical host-backed directory.
     /// "SKILL.md" is always first; remaining files are sorted alphabetically.
     func listSkillFiles(_ skillId: String) -> [String] {
         let libraryDir = skillDirectoryURL(for: skillId)
@@ -1113,7 +1115,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     }
 
     /// Reads the content of any file inside the skill directory by relative path.
-    /// Checks Library first, then falls back to rootfs.
+    /// Reads from the canonical host-backed directory.
     func readSkillFile(_ skillId: String, relativePath: String) -> String? {
         let libraryFile = skillDirectoryURL(for: skillId).appendingPathComponent(relativePath)
         if let content = try? String(contentsOf: libraryFile, encoding: .utf8) {
@@ -1137,13 +1139,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             try? fm.createDirectory(at: rootfsFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? content.write(to: rootfsFile, atomically: true, encoding: .utf8)
 
-            // [T-ios-skill-backup-fakefs] A file at a NEW relative path needs a
-            // meta.db row or the guest cannot see it until the next cold-start
-            // mount walk — the same per-file registration importFromArchive
-            // and the GitHub importer do. No-op for paths already registered.
-            let linuxPath = "/var/minis/skills/\(skillId)/\(relativePath)"
-            ensureParentDirsInMetaDB(for: linuxPath)
-            ensureFakefsMetadata(for: linuxPath, isDirectory: false)
+            // [T-ios-skill-backup-fakefs] Writes go directly to the canonical host-backed skills tree mounted at /var/minis/skills.
 
             // Update skill's updatedAt and mark dirty so bundled file changes trigger iCloud sync
             if let idx = skills.firstIndex(where: { $0.id == skillId }) {
@@ -1429,7 +1425,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
     /// Rescan disk vs the previous in-memory snapshot, then markDirty
     /// for every skill whose on-disk state diverged (new SKILL.md
     /// appeared, contents changed, or the directory disappeared
-    /// entirely). Intended to be called from the debounced fakefs
+    /// entirely). Intended to be called from the host filesystem
     /// notifier — a few seconds after iSH shell tools settle down.
     ///
     /// Unlike `reload()`, which only refreshes the in-memory list and
@@ -1463,7 +1459,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             Task { await ChatStore.shared.markDirty(
                 recordType: "Skill", recordId: id, operation: "upsert"
             ) }
-            syncLog.info("[SkillSync] fakefs rescan → markDirty upsert (new): id=\(id.prefix(8))")
+            syncLog.info("[SkillSync] filesystem rescan → markDirty upsert (new): id=\(id.prefix(8))")
         }
 
         // Removed skills (agent rm -rf'd the dir).
@@ -1472,7 +1468,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             Task { await ChatStore.shared.markDirty(
                 recordType: "Skill", recordId: id, operation: "delete"
             ) }
-            syncLog.info("[SkillSync] fakefs rescan → markDirty delete (gone): id=\(id.prefix(8))")
+            syncLog.info("[SkillSync] filesystem rescan → markDirty delete (gone): id=\(id.prefix(8))")
         }
 
         // Existing skills: check if anything inside the dir is newer
@@ -1500,7 +1496,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                 Task { await ChatStore.shared.markDirty(
                     recordType: "Skill", recordId: skill.id, operation: "upsert"
                 ) }
-                syncLog.info("[SkillSync] fakefs rescan → markDirty upsert (mtime newer): id=\(skill.id.prefix(8)) prev=\(prev) latest=\(latest)")
+                syncLog.info("[SkillSync] filesystem rescan → markDirty upsert (mtime newer): id=\(skill.id.prefix(8)) prev=\(prev) latest=\(latest)")
             }
         }
     }
@@ -1592,14 +1588,14 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                         dbUpdateSkillMeta(id: id, name: resolvedName, description: resolvedDesc, version: version, updatedAt: updatedAt)
                     }
                 } else {
-                    // SKILL.md missing from Library — check rootfs as well
+                    // SKILL.md missing from Library — check canonical skills tree as well
                     let rootfsFile = rootfsSkillsDir.appendingPathComponent(id).appendingPathComponent("SKILL.md")
                     if let rootfsContent = try? String(contentsOf: rootfsFile, encoding: .utf8) {
                         let parsed = Self.parse(skillMD: rootfsContent)
                         body = parsed.body
                     } else {
                         // [T-ios-skill-circuit-breaker] Circuit Breaker:
-                        // Guard against mass pruning when container or rootfs mount is unready on cold start/crash.
+                        // Guard against mass pruning when container or host-share storage is unready on cold start/crash.
                         var isDir: ObjCBool = false
                         let storageReady = fm.fileExists(atPath: skillsDir.path, isDirectory: &isDir) && isDir.boolValue
                         var totalCustom = 0
@@ -1622,7 +1618,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
                         if !storageReady || tripped {
                             AppLogger(category: "SkillStore").error("Circuit breaker tripped or storage unready (\(missingCustom)/\(totalCustom) missing). Aborting dbDeleteSkill for \(id) to prevent mass data wipe.")
                         } else {
-                            // Skill files deleted from both locations — remove from DB
+                            // Skill files deleted from the canonical location — remove from DB
                             dbDeleteSkill(id: id)
                             continue
                         }
@@ -1669,7 +1665,7 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
         }
     }
 
-    // MARK: - Rootfs Sync
+    // MARK: - Canonical host-share sync
 
     private func syncToRootfs(skill: Skill, content: String) {
         let destDir = rootfsSkillsDir.appendingPathComponent(skill.id)
@@ -1680,74 +1676,11 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
 
         let linuxSkillDir = "/var/minis/skills/\(skill.id)"
         let linuxSkillFile = "\(linuxSkillDir)/SKILL.md"
-        ensureParentDirsInMetaDB(for: linuxSkillFile)
-        ensureFakefsMetadata(for: linuxSkillDir, isDirectory: true)
-        ensureFakefsMetadata(for: linuxSkillFile, isDirectory: false)
     }
 
-    // MARK: - Fakefs meta.db helpers
-
-    private static let SQLITE_TRANSIENT_PTR = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-
-    private var fakefsMetaDBPath: String {
-        let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return documents.appendingPathComponent("alpine-rootfs/meta.db").path
-    }
-
-    private func bindPathBlob(_ stmt: OpaquePointer, index: Int32, path: String) {
-        let utf8 = Array(path.utf8)
-        sqlite3_bind_blob(stmt, index, utf8, Int32(utf8.count), Self.SQLITE_TRANSIENT_PTR)
-    }
-
-    private func ensureFakefsMetadata(for linuxPath: String, isDirectory: Bool) {
-        var fdb: OpaquePointer?
-        guard sqlite3_open_v2(fakefsMetaDBPath, &fdb, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-              let fdb else { return }
-        defer { sqlite3_close(fdb) }
-
-        var checkStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(fdb, "SELECT inode FROM paths WHERE path = ?", -1, &checkStmt, nil) == SQLITE_OK,
-              let checkStmt else { return }
-        defer { sqlite3_finalize(checkStmt) }
-
-        bindPathBlob(checkStmt, index: 1, path: linuxPath)
-        if sqlite3_step(checkStmt) == SQLITE_ROW { return }
-
-        let mode: UInt32 = isDirectory ? 0o040755 : 0o100644
-        var statBytes: [UInt8] = Array(repeating: 0, count: 16)
-        let leMode = mode.littleEndian
-        withUnsafeBytes(of: leMode) { src in
-            for i in 0..<4 { statBytes[i] = src[i] }
-        }
-
-        var insertStatStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(fdb, "INSERT INTO stats (stat) VALUES (?)", -1, &insertStatStmt, nil) == SQLITE_OK,
-              let insertStatStmt else { return }
-        defer { sqlite3_finalize(insertStatStmt) }
-
-        sqlite3_bind_blob(insertStatStmt, 1, statBytes, Int32(statBytes.count), Self.SQLITE_TRANSIENT_PTR)
-        guard sqlite3_step(insertStatStmt) == SQLITE_DONE else { return }
-
-        var insertPathStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(fdb, "INSERT OR REPLACE INTO paths (path, inode) VALUES (?, last_insert_rowid())", -1, &insertPathStmt, nil) == SQLITE_OK,
-              let insertPathStmt else { return }
-        defer { sqlite3_finalize(insertPathStmt) }
-
-        bindPathBlob(insertPathStmt, index: 1, path: linuxPath)
-        sqlite3_step(insertPathStmt)
-    }
-
-    private func ensureParentDirsInMetaDB(for linuxPath: String) {
-        var current = (linuxPath as NSString).deletingLastPathComponent
-        var dirs: [String] = []
-        while current != "/" && !current.isEmpty {
-            dirs.append(current)
-            current = (current as NSString).deletingLastPathComponent
-        }
-        for dir in dirs.reversed() {
-            ensureFakefsMetadata(for: dir, isDirectory: true)
-        }
-    }
+    // Host-backed /var/minis/skills needs no metadata mirror. Executable
+    // bits are normal POSIX attributes on this host tree and are preserved or
+    // repaired by the backup importer.
 
     // MARK: - Helpers
 
@@ -1941,21 +1874,13 @@ Do not create extraneous files: README.md, INSTALLATION_GUIDE.md, CHANGELOG.md, 
             if existingData != fileData {
                 try? fileData.write(to: destFile)
 
-                // Sync to rootfs only when file changed
-                let rootfsDir = rootfsSkillsDir.appendingPathComponent(skill.id)
-                let rootfsDest = rootfsDir.appendingPathComponent(relPath)
-                try? fm.createDirectory(at: rootfsDest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? fileData.write(to: rootfsDest)
                 logger.info("[siblings] wrote \(relPath) (\(fileData.count)B)")
             } else {
                 logger.info("[siblings] kept \(relPath) (unchanged, \(fileData.count)B)")
             }
             outcome.filesWritten += 1
 
-            // Ensure fakefs metadata for file and parent dirs
-            let linuxPath = "/var/minis/skills/\(skill.id)/\(relPath)"
-            ensureParentDirsInMetaDB(for: linuxPath)
-            ensureFakefsMetadata(for: linuxPath, isDirectory: false)
+            // File is already in the canonical host-backed skills tree
         }
     }
 
@@ -2262,8 +2187,6 @@ extension SkillStore {
                 try? fm.removeItem(at: libFile)
                 let rootfsFile = rootfsDir.appendingPathComponent(rel)
                 try? fm.removeItem(at: rootfsFile)
-                let linuxPath = "/var/minis/skills/\(skillId)/\(rel)"
-                removeFakefsPathIfPresent(linuxPath)
                 prunedCount += 1
                 syncLogger.info("[IMPORT] '\(skillId)' pruned stale bundled file: \(rel)")
             }
@@ -2288,9 +2211,6 @@ extension SkillStore {
                 try? fm.createDirectory(at: rootfsFile.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? entry.data.write(to: rootfsFile)
 
-                let linuxPath = "/var/minis/skills/\(skillId)/\(rel)"
-                ensureParentDirsInMetaDB(for: linuxPath)
-                ensureFakefsMetadata(for: linuxPath, isDirectory: false)
 
                 extractedCount += 1
                 syncLogger.info("[IMPORT] '\(skillId)' extracted: \(rel) (\(entry.data.count) bytes)")
@@ -2302,17 +2222,6 @@ extension SkillStore {
         }
     }
 
-    /// Best-effort removal of a fakefs symlink/file for a given Linux
-    /// guest path, mirroring how the rest of the import pipeline writes
-    /// meta entries on the way in. We swallow errors because the
-    /// canonical filesystem state is the Library/rootfs copy we just
-    /// removed above — fakefs cleanup is a niceness, not a correctness
-    /// requirement.
-    private func removeFakefsPathIfPresent(_ linuxPath: String) {
-        if #available(iOS 17.0, *) {
-            RootfsManager.shared.removeFakefsPath(linuxPath)
-        }
-    }
 }
 
 // BEGIN SkillZipPackaging

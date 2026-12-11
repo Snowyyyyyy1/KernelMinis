@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on Foundation
+ * [OUTPUT]: provides the DebugMethodRegistry method catalog consumed by rpc.discover
+ * [POS]: static DEBUG-only RPC schema catalog in src/ios/Debug; must stay synchronized with DebugJSONRPC dispatch
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 #if DEBUG
 import Foundation
 
@@ -173,6 +179,32 @@ enum DebugMethodRegistry {
             ],
             returns: "{exitCode, pid, error, stdout, stderr, duration, timedOut}",
             example: ["command": "ls /var/minis/workspace", "timeout": 30, "stdinScript": true, "sessionId": "ABC123..."]
+        ),
+        MethodSpec(
+            name: "debug.swiptermExecute",
+            description: "DEBUG validation harness for the execution facade. It bypasses legacy ISH executors and calls MinisExecutionBackend.run directly, preserving non-PTY stdin/stdout/stderr pipes, explicit session routing, timeout, and optional cancellation evidence.",
+            params: [
+                ParamSpec(name: "command", type: "string", required: true, default: nil, description: "Shell command passed through the facade as /bin/sh -lc inside minis-session-exec."),
+                ParamSpec(name: "sessionId", type: "string", required: false, default: nil, description: "Explicit execution session. Defaults to a unique debug-swipterm UUID."),
+                ParamSpec(name: "ownerId", type: "string", required: false, default: nil, description: "Optional owner identity used for owner-scoped cancellation."),
+                ParamSpec(name: "workingDirectory", type: "string", required: false, default: "/root", description: "Guest working directory passed to minis-session-exec."),
+                ParamSpec(name: "env", type: "object", required: false, default: nil, description: "Optional guest environment overrides."),
+                ParamSpec(name: "stdin", type: "string", required: false, default: nil, description: "UTF-8 stdin bytes fed through the pipe stdio API."),
+                ParamSpec(name: "stdinBase64", type: "string", required: false, default: nil, description: "Binary stdin encoded as base64; takes precedence over stdin."),
+                ParamSpec(name: "timeout", type: "number", required: false, default: 30, description: "Facade timeout in seconds, clamped to [1,120]."),
+                ParamSpec(name: "captureLimit", type: "int", required: false, default: nil, description: "Optional per-stream captured-byte retention limit."),
+                ParamSpec(name: "cancelAfter", type: "number", required: false, default: nil, description: "When present, start the command, wait this many seconds, then dispatch facade interruption for the explicit session/owner before awaiting the result."),
+                ParamSpec(name: "hostProbePath", type: "string", required: false, default: nil, description: "Optional guest path resolved through backend.hostURL after the run."),
+            ],
+            returns: "{backend, sessionId, termination, exitCode, duration, started, pid, stdout, stderr, stdoutBytes, stderrBytes, dropped-byte counts, stdinBytes, interruptCount, hostProbeURL}",
+            example: ["command": "cat; echo E >&2; exit 42", "stdin": "PIPEIN", "sessionId": "validation-session", "timeout": 10]
+        ),
+        MethodSpec(
+            name: "debug.swiptermEngine",
+            description: "DEBUG: code-generation state of the Linux engine: AOT blocks linked into this build (table) and attached to decoded guest pages so far (bound), and whether the JIT is prepared and enabled.",
+            params: [],
+            returns: "{aotEnabled, aotTablePages, aotTableBlocks, aotDecodedPages, aotBoundPages, aotBoundBlocks, jitPrepared, jitEnabled}",
+            example: [:]
         ),
         MethodSpec(
             name: "debug.chatSearch",

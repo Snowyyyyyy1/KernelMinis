@@ -820,7 +820,7 @@ extension AIChatViewModel {
         // clears, so a command still stuck after that first tap left every
         // further tap a silent no-op.
         let shellRunning = (fsSessionId ?? sessionId).map {
-            ISHExecutionCoordinator.hasStoppableCommand(sessionId: $0, ownerId: sessionId)
+            Stage1ShellExecutionRegistry.shared.contains(sessionID: $0, ownerID: sessionId)
         } ?? false
         guard !runningCommandPids.isEmpty || shellRunning || toolDelayWaitActive || browserLoading else {
             logger.info("⏹️ stopCurrentCommand — nothing to stop sid=\(self.sessionId?.prefix(8) ?? "nil")")
@@ -871,7 +871,12 @@ extension AIChatViewModel {
             // killed a sibling's `sleep 90` (exit 15), and that sibling then
             // reported "done" on a task it never finished.
             if let sid = fsSessionId ?? sessionId {
-                killed = ISHExecutionCoordinator.stopAllNonisolated(sessionId: sid, ownerId: sessionId)
+                if let backend = Stage1ExecutionRuntimeLocator.backendIfInstalled() {
+                    killed = backend.interrupt(sessionID: sid, ownerID: sessionId)
+                } else {
+                    logger.error("⏹️ stopCurrentCommand — execution backend unavailable; cannot signal shell commands")
+                    killed = 0
+                }
             } else {
                 logger.warning("⏹️ stopCurrentCommand — no sessionId on vm=\(self.vmInstanceId); nothing to scope the kill to")
                 killed = 0
@@ -879,7 +884,7 @@ extension AIChatViewModel {
             // [T-shell-stop-abandon] …and a command that has not exited
             // `stopAbandonGrace` later gets its result anyway, so the tool
             // ends even when the process is stuck in host I/O.
-            logger.info("⏹️ stopCurrentCommand — signalled \(killed) shell command(s) sid=\(self.sessionId?.prefix(8) ?? "nil"); abandon after \(ISHExecutionCoordinator.stopAbandonGrace)s if still running")
+            logger.info("⏹️ stopCurrentCommand — signalled \(killed) shell command(s) sid=\(self.sessionId?.prefix(8) ?? "nil"); abandon after \(Stage1ExecutionRuntimeLocator.stopAbandonGrace)s if still running")
         }
         runningCommandPids.removeAll()
         commandStartTime = nil
@@ -894,7 +899,10 @@ extension AIChatViewModel {
         toolLoopDetector.reset()
 
         if let sessionId {
-            Task { await ISHExecutionCoordinator.shared.sessionDidTerminate(sessionId: sessionId) }
+            Stage1ShellExecutionRegistry.shared.removeSession(sessionId)
+            Task {
+                await Stage1ExecutionRuntimeLocator.backendIfInstalled()?.removeSession(sessionId)
+            }
             BrowserTabPool.deletePersistedData(for: sessionId)
             BrowserUseOffloadBridge.releasePool(forSession: sessionId)
             Task {

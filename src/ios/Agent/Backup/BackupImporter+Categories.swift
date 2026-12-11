@@ -1,3 +1,10 @@
+/**
+ * [INPUT]: depends on BackupImporter file indexes, host-backed memory/skills/shared/mcp-servers directories, SkillStore, and SQLite-backed app stores
+ * [OUTPUT]: provides backup category import implementations and rollback snapshot assembly
+ * [POS]: restores canonical host-share trees directly; it performs no host-share metadata registration and repairs script execute bits after skill restore
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 import Foundation
 
 private let logger = AppLogger(category: "Backup")
@@ -249,7 +256,7 @@ extension BackupImporter {
         report.filesWritten = files.written
         report.bytesWritten = files.bytes
         report.missingBlobs = files.missingBlobs
-        // Per §3.2 no meta.db write is needed: every mount re-walks this
+        // Per §3.2 no metadata mirror is needed: the restored tree is itself the host-backed share
         // directory and re-registers rows, so the guest sees the files after the
         // next boot.
         return report
@@ -297,16 +304,10 @@ extension BackupImporter {
         report.bytesWritten = files.bytes
         report.missingBlobs = files.missingBlobs
 
-        // [T-ios-skill-backup-fakefs] Make the restored bundled files visible
-        // to the guest NOW. restoreFileTree only copies blobs into the App
-        // Group directory; unlike SKILL.md (importSkillFromSync → syncToRootfs
-        // → ensureFakefsMetadata) nothing above registered these paths in
-        // iSH's meta.db. Shared Files can skip that because every mount
-        // re-walks its directory (see importSharedFiles) — but a skill's
-        // scripts have to run right after the restore, not after the next
-        // cold start. Same per-file registration importFromArchive and the
-        // GitHub importer do, batched per skill directory; idempotent, so
-        // skills whose files already had rows are unaffected.
+        // The restored tree is already the canonical host-backed
+        // /var/minis/skills tree, so no metadata mirror is needed. Backup
+        // blobs do not carry POSIX modes; repair the execute bit for files
+        // whose content explicitly declares a shebang interpreter.
         if files.written > 0 {
             let restoredSkillIds = Set(fileIndex.lazy
                 .filter { $0.category == BackupCategory.skills.rawValue }
@@ -315,18 +316,36 @@ extension BackupImporter {
                     guard parts.count >= 3, parts[0] == "skills" else { return nil }
                     return parts[1]
                 })
-            var registered = 0
-            for skillId in restoredSkillIds.sorted() {
-                let hostDir = AIChatViewModel.minisSkillsPersistentDir
-                    .appendingPathComponent(skillId, isDirectory: true)
-                guard FileManager.default.fileExists(atPath: hostDir.path) else { continue }
-                registered += await ISHExecutionCoordinator.shared.registerFakefsMetadataRecursively(
-                    for: hostDir,
-                    linuxPrefix: "\(AIChatViewModel.minisSkillsLinuxDir)/\(skillId)")
-            }
-            logger.info("[Backup] skills: registered \(registered) meta.db entries for \(restoredSkillIds.count) restored skill dir(s)")
+            let repaired = repairSkillExecuteBits(skillIds: restoredSkillIds)
+            logger.info("[Backup] skills: repaired execute bit on \(repaired) script(s) across \(restoredSkillIds.count) restored skill dir(s)")
         }
         return report
+    }
+
+    /// Restores executable permission for scripts identified by a shebang.
+    /// Backup archives intentionally do not trust archived POSIX modes; this
+    /// conservative repair makes scripts runnable without marking arbitrary
+    /// data files executable.
+    private func repairSkillExecuteBits(skillIds: Set<String>) -> Int {
+        let fm = FileManager.default
+        var repaired = 0
+        for skillId in skillIds {
+            let root = AIChatViewModel.minisSkillsPersistentDir
+                .appendingPathComponent(skillId, isDirectory: true)
+            guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
+            for case let file as URL in enumerator {
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: file.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+                guard let handle = try? FileHandle(forReadingFrom: file),
+                      let prefix = try? handle.read(upToCount: 2),
+                      prefix == Data([0x23, 0x21]) else { continue } // #!
+                try? handle.close()
+                if (try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)) != nil {
+                    repaired += 1
+                }
+            }
+        }
+        return repaired
     }
 
     // MARK: - Memory & Soul

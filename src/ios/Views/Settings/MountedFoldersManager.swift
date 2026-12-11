@@ -10,11 +10,18 @@
 //  - We create a persistent bookmark and remember (id, name, bookmark, sourceDisplay)
 //  - On app launch, activateAll() resolves bookmarks and holds security scopes
 //    for the entire app lifetime
-//  - ensureMinisSymlinks() creates /var/minis/mounts/<name> symlinks in fakefs
+//  - MinisExternalMountStore publishes /var/minis/mounts/<name> bind-mount data for the execution facade
 //
-//  Note: iSH shell cannot follow these symlinks (no scope in kernel thread).
+//  Note: iSH shell cannot follow these host-share mounts (no scope in kernel thread).
 //  Only FileBrowserView and the Swift app process can read/write through them.
 //
+
+/**
+ * [INPUT]: depends on Foundation/FileProvider security-scoped bookmarks and MinisExternalMountSpec/MinisHostShareResolver from the root-image layer
+ * [OUTPUT]: exports MountedFolderEntry, MountedFoldersManager, and MinisExternalMountStore
+ * [POS]: owns external-folder bookmark activation lifetime and publishes facade-consumable mount snapshots; it does not create fakefs host-share mounts
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 
 import Foundation
 import FileProvider
@@ -116,6 +123,36 @@ enum MountActivationState: Equatable {
     var isActive: Bool {
         if case .active = self { return true }
         return false
+    }
+}
+
+/// Process-wide, lock-protected mount snapshot consumed by host-share path
+/// resolution. The execution facade can adapt these specs one-to-one into its
+/// ExternalMountSpec while security-scope lifetime remains owned by
+/// MountedFoldersManager.
+final class MinisExternalMountStore: @unchecked Sendable {
+    static let shared = MinisExternalMountStore()
+    private let lock = NSLock()
+    private var mounts: [MinisExternalMountSpec] = []
+
+    private init() {}
+
+    func replace(_ specs: [MinisExternalMountSpec]) {
+        lock.withLock { mounts = specs }
+    }
+
+    func snapshot() -> [MinisExternalMountSpec] {
+        lock.withLock { mounts }
+    }
+
+    func hostURL(forGuestPath path: String) -> URL? {
+        MinisHostShareResolver.hostURL(
+            forGuestPath: path,
+            sessionID: nil,
+            sessionBase: URL(fileURLWithPath: "/"),
+            globalBucketURLs: [:],
+            externalMounts: snapshot()
+        )
     }
 }
 
@@ -316,9 +353,8 @@ final class MountedFoldersManager {
 
         // Activate immediately so it's usable without restart.
         activate(entry: entry)
-        // Create/refresh the fakefs symlink so FileBrowserView sees it.
-        AIChatViewModel.refreshMountedFolderSymlinks()
-        // Register the new mount with the iSH kernel bind-mount table so the
+        // The execution facade creates the guest bind mount from the snapshot.
+        // Register the new mount with the iSH facade mount snapshot so the
         // shell can read/write it directly (no-op if kernel not booted).
         pushExternalMountSnapshot()
         mountLog.info("added mount '\(entry.name)' -> \(pickedURL.lastPathComponent)")
@@ -360,7 +396,7 @@ final class MountedFoldersManager {
         }
     }
 
-    /// Rename a mount. Stops old symlink, creates new one.
+    /// Rename a mount and publish the updated snapshot.
     func rename(id: UUID, to newName: String) throws {
         let name = newName.trimmingCharacters(in: .whitespaces)
         guard MountedFolderEntry.isValidMountName(name) else { throw AddError.invalidName }
@@ -369,13 +405,11 @@ final class MountedFoldersManager {
         let oldName = entries[idx].name
         entries[idx].name = name
         save()
-        // Remove old symlink; recreate all.
-        removeMountSymlink(name: oldName)
-        AIChatViewModel.refreshMountedFolderSymlinks()
+        // Publish the renamed mount below; no fakefs host-share mount is recreated.
         pushExternalMountSnapshot()
     }
 
-    /// Remove a mount. Releases its scope and removes the symlink.
+    /// Remove a mount, release its scope, and publish the updated snapshot.
     func remove(id: UUID) {
         guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
         let entry = entries[idx]
@@ -387,11 +421,10 @@ final class MountedFoldersManager {
         canonicalMountPaths.removeValue(forKey: id)
         activationStates.removeValue(forKey: id)
 
-        removeMountSymlink(name: entry.name)
 
         entries.remove(at: idx)
         save()
-        // Reconcile iSH bind-mount table so the removed entry is unbound.
+        // Reconcile facade mount snapshot so the removed entry is unbound.
         pushExternalMountSnapshot()
         mountLog.info("removed mount '\(entry.name)'")
     }
@@ -822,21 +855,19 @@ final class MountedFoldersManager {
         return nil
     }
 
-    /// Build the current external-mount snapshot, write it to the shared
-    /// storage read by the iSH execution coordinator, and ask the coordinator
-    /// to apply it immediately (no-op if the kernel isn't booted yet —
-    /// performMount will pick up the snapshot on the next session mount).
+    /// Build the current external-mount snapshot and publish it for the
+    /// execution facade and host file tools. Entries are omitted while their
+    /// security scope is inactive; activation state is never duplicated here.
     func pushExternalMountSnapshot() {
         var droppedNames: [String] = []
-        let snapshot: [ISHExecutionCoordinator.ExternalMountSpec] = entries.compactMap { entry in
+        let snapshot: [MinisExternalMountSpec] = entries.compactMap { entry in
             guard let url = activeURLs[entry.id] else {
                 let state = activationStates[entry.id].map { "\($0)" } ?? "nil"
                 droppedNames.append("\(entry.name)[\(String(entry.id.uuidString.prefix(8)))]:state=\(state)")
                 return nil
             }
             let linuxDir = "\(AIChatViewModel.minisMountsLinuxDir)/\(entry.name)"
-            // Effective writable = source is actually writable AND user allows it.
-            return ISHExecutionCoordinator.ExternalMountSpec(
+            return MinisExternalMountSpec(
                 linuxDir: linuxDir,
                 hostPath: url.path,
                 readOnly: !entry.effectiveWritable
@@ -847,42 +878,25 @@ final class MountedFoldersManager {
         } else {
             mountLog.warning("pushExternalMountSnapshot: \(snapshot.count) active / \(entries.count) total — dropped (no activeURL): \(droppedNames.joined(separator: ", "))")
         }
-        // [MOUNT-DIAG] Snapshot contents at push time, so we can correlate
-        // with the coordinator-side apply log. Each line includes whether the
-        // host path is currently reachable from this process — distinguishes
-        // "scope held + readable" from "scope held but XPC unresponsive" from
-        // "scope dropped".
-        //
-        // **Runs off the main thread.** This whole loop exists only to emit a
-        // log line, but `stat()` on a mount backed by a network share or
-        // another app's FileProvider is a synchronous XPC round-trip to the
-        // owning provider — on a slow or unreachable volume it parks the
-        // calling thread. This type is `@MainActor`, and several callers reach
-        // here from a detached task's `MainActor.run` tail (activateAll's
-        // completion, ensureContentsMaterialized), so the block landed on the
-        // main thread and tripped the 10s scene-update watchdog → SIGKILL
-        // (0x8BADF00D). Nothing below depends on these values, so deferring
-        // them is free.
+
+        // Diagnostics run off the main thread because stat() on FileProvider-
+        // backed mounts can block on provider XPC.
         let diagSnapshot = snapshot
         Task.detached(priority: .utility) {
-            for (i, s) in diagSnapshot.enumerated() {
+            for (i, spec) in diagSnapshot.enumerated() {
                 var st = stat()
-                let rc = stat(s.hostPath, &st)
-                // Capture errno immediately — any intervening call can clobber it.
+                let rc = stat(spec.hostPath, &st)
                 let err = errno
                 if rc == 0 {
-                    mountLog.info("MOUNT-DIAG push [\(i)] \(s.linuxDir) -> \(s.hostPath) ro=\(s.readOnly) hostStat=OK mode=0o\(String(st.st_mode & 0o777, radix: 8))")
+                    mountLog.info("MOUNT-DIAG push [\(i)] \(spec.linuxDir) -> \(spec.hostPath) ro=\(spec.readOnly) hostStat=OK mode=0o\(String(st.st_mode & 0o777, radix: 8))")
                 } else {
                     let errStr = String(cString: strerror(err))
-                    mountLog.warning("MOUNT-DIAG push [\(i)] \(s.linuxDir) -> \(s.hostPath) ro=\(s.readOnly) hostStat=FAILED errno=\(err) (\(errStr))")
+                    mountLog.warning("MOUNT-DIAG push [\(i)] \(spec.linuxDir) -> \(spec.hostPath) ro=\(spec.readOnly) hostStat=FAILED errno=\(err) (\(errStr))")
                 }
             }
         }
-        // Synchronous write to the thread-safe shared storage — visible to
-        // performMount immediately, no actor hop required.
-        ISHExecutionCoordinator.setExternalMountSnapshot(snapshot)
-        // Also ask the coordinator to reconcile now (async, no-op if not booted).
-        Task { await ISHExecutionCoordinator.shared.applyExternalMountSnapshot() }
+
+        MinisExternalMountStore.shared.replace(snapshot)
     }
 
     /// Re-activate a single entry (used on add and manual reauth).
@@ -946,7 +960,7 @@ final class MountedFoldersManager {
     /// Resolve `url`'s canonical path off the main thread and memoize it.
     /// Seeds the cache with the unresolved path immediately so callers have
     /// something usable before the background resolve lands — for the common
-    /// case where the mount root contains no symlinks the two are identical.
+    /// case where the mount root contains no host-share mounts the two are identical.
     private func cacheCanonicalPath(for id: UUID, url: URL) {
         canonicalMountPaths[id] = url.standardized.path
         Task.detached(priority: .utility) {
@@ -966,7 +980,7 @@ final class MountedFoldersManager {
         activeURLs[id]
     }
 
-    /// Canonical (symlink-resolved, standardized) host path for an active
+    /// Canonical (host-share mount-resolved, standardized) host path for an active
     /// mount. Precomputed at activation — safe to call on the main thread,
     /// unlike `resolvedURL(for:)?.resolvingSymlinksInPath()`.
     func canonicalPath(for id: UUID) -> String? {
@@ -979,7 +993,7 @@ final class MountedFoldersManager {
         return activeURLs[entry.id]
     }
 
-    /// Returns the entry matching a fakefs symlink path (`/var/minis/mounts/<name>/...`).
+    /// Returns the entry matching a host-share mount path (`/var/minis/mounts/<name>/...`).
     /// Useful for FileBrowserView to decide whether to use NSFileCoordinator.
     func entryForLinuxPath(_ linuxPath: String) -> MountedFolderEntry? {
         let prefix = AIChatViewModel.minisMountsLinuxDir + "/"
@@ -1046,15 +1060,4 @@ final class MountedFoldersManager {
         return succeeded
     }
 
-    /// Remove the fakefs symlink for a mount by name. Safe to call when it doesn't exist.
-    private func removeMountSymlink(name: String) {
-        let dataPath = RootfsManager.shared.dataPath
-        let linkPath = dataPath
-            .appendingPathComponent("var/minis/mounts", isDirectory: true)
-            .appendingPathComponent(name)
-        var lstatBuf = stat()
-        if lstat(linkPath.path, &lstatBuf) == 0 {
-            unlink(linkPath.path)
-        }
-    }
 }

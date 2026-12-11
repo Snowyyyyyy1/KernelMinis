@@ -51,6 +51,15 @@ echo "==> $(go version) tags='${GO_TAGS}'"
 build_slice iphoneos          "-miphoneos-version-min=16.0"        device
 build_slice iphonesimulator   "-mios-simulator-version-min=16.0"   simulator
 
+# The app also links SwiptermKit's LibSwipterm, a second Go c-archive with
+# its own runtime.  Two Go runtimes in one process collide on the global
+# cgo-ABI symbols (_crosscall2, __cgo_topofstack, ...): the linker keeps one
+# copy and cgo callbacks cross runtimes, corrupting the heap
+# (`fatal error: bad sweepgen in refill` -> SIGABRT).  Privatize rclone's
+# copy of that ABI so each archive is self-contained.
+python3 "$ROOT/deps/privatize_go_carchive.py" \
+  "$BUILD/device/librclone.a" "$BUILD/simulator/librclone.a"
+
 # c-archive emits librclone.h next to each .a; both slices share one header.
 for t in device simulator; do
   mkdir -p "$BUILD/$t/include"

@@ -8,17 +8,26 @@
 //  in real time.
 //
 
+/**
+ * [INPUT]: depends on FFmpeg.framework ffmpeg_main, thread-local stdio redirection hooks, POSIX threads/fds, and the legacy native-offload registry
+ * [OUTPUT]: provides the serialized ffmpeg command implementation, binary stdio wiring, VideoToolbox argv compatibility rewriting, and poisoned-abandonment protection
+ * [POS]: the ffmpeg critical offload implementation within NativeOffloads; CriticalOffloadMigration calls its public handler without changing global serialization
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <signal.h>
+#include <errno.h>
 #include <pthread.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include "kernel/native_offload.h"
+#import "FFmpegOffload.h"
 #include <FFmpeg/FFmpeg.h>
 
 // ── Thread-local stdio redirection (defined in fftools_stdio_redirect.c,
@@ -287,14 +296,15 @@ static void *ffmpeg_thread_func(void *arg) {
 /// layer. Called from the SIGNALLING thread while ffmpeg is still running, so
 /// it must not touch anything the ffmpeg thread owns — it only sets a flag the
 /// waiting side polls.
-static bool ffmpeg_abort_requested(int sig) {
+bool ffmpeg_abort_requested(int sig) {
     atomic_store_explicit(&g_ffmpeg_abort_requested, true, memory_order_release);
     NSLog(@"[FFmpegOffload] abort requested by signal %d — will stop waiting for ffmpeg_main()", sig);
     return true;
 }
 
-static int ffmpeg_handler(int argc, char **argv,
-                          int stdin_fd, int stdout_fd, int stderr_fd) {
+static int ffmpeg_handler_impl(int argc, char **argv,
+                               int stdin_fd, int stdout_fd, int stderr_fd,
+                               FFmpegOffloadCancellationCheck cancellationCheck) {
     // [T-ish-offload-signal-forward] Refuse immediately if a previous transcode
     // was abandoned. Its orphaned thread still owns ffmpeg's non-thread-safe
     // globals, so running now would corrupt the heap — and blocking on the mutex
@@ -310,7 +320,19 @@ static int ffmpeg_handler(int argc, char **argv,
     }
 
     // ── Serialize: only one ffmpeg_main() at a time ──
-    pthread_mutex_lock(&ffmpeg_mutex);
+    // Migrated invocations poll the mutex so cancellation of a queued caller
+    // does not get mistaken for cancellation of the currently active one.
+    if (cancellationCheck) {
+        while (true) {
+            if (cancellationCheck()) return 130;
+            int lockErr = pthread_mutex_trylock(&ffmpeg_mutex);
+            if (lockErr == 0) break;
+            if (lockErr != EBUSY) return 1;
+            usleep(20 * 1000);
+        }
+    } else {
+        pthread_mutex_lock(&ffmpeg_mutex);
+    }
 
     // Re-check under the lock: a concurrent caller may have poisoned it while
     // we waited.
@@ -410,7 +432,8 @@ static int ffmpeg_handler(int argc, char **argv,
                 pthread_join(thr, NULL);   // reap; already finished, cannot block
                 break;
             }
-            if (atomic_load_explicit(&g_ffmpeg_abort_requested, memory_order_acquire)) {
+            if (atomic_load_explicit(&g_ffmpeg_abort_requested, memory_order_acquire) ||
+                (cancellationCheck && cancellationCheck())) {
                 abandoned = true;
                 break;
             }
@@ -495,6 +518,19 @@ static int ffmpeg_handler(int argc, char **argv,
     int ret = ctx->ret;
     ffmpeg_ctx_release(ctx);
     return ret;
+}
+
+int ffmpeg_handler_explicit(int argc, char **argv,
+                            int stdin_fd, int stdout_fd, int stderr_fd,
+                            FFmpegOffloadCancellationCheck cancellation_check) {
+    return ffmpeg_handler_impl(argc, argv, stdin_fd, stdout_fd, stderr_fd,
+                               cancellation_check);
+}
+
+int ffmpeg_handler(int argc, char **argv,
+                   int stdin_fd, int stdout_fd, int stderr_fd) {
+    return ffmpeg_handler_impl(argc, argv, stdin_fd, stdout_fd, stderr_fd,
+                               NULL);
 }
 
 void ffmpeg_offload_register(void) {

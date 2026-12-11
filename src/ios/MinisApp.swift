@@ -228,6 +228,9 @@ struct MinisApp: App {
                     .overlay(alignment: .top) {
                         BackgroundInterruptionBanner()
                     }
+                    .overlay(alignment: .top) {
+                        RootImageSetupBanner()
+                    }
                 AudioPiPCapsule()
                 // Global read-replies capsule — a SINGLE app-root instance driven by
                 // VoiceOutputState, so it persists across chat → home (no per-session

@@ -6,10 +6,23 @@
 //  Subcommands: list, search, run
 //
 
+/**
+ * [INPUT]: depends on NativeOffloadUtils argument/output helpers, Minis-Swift model bridge methods, POSIX fd reading, and the legacy native-offload registry
+ * [OUTPUT]: provides the minis-model-use list/search/run implementation, EOF stdin reading, explicit-session dispatch, bounded cancellation, and legacy registration
+ * [POS]: the model-use critical offload implementation within NativeOffloads; CriticalOffloadMigration rewrites paths and supplies explicit identity
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 #import <Foundation/Foundation.h>
+#import "ModelUseOffload.h"
 #import "NativeOffloadUtils.h"
 #include "kernel/native_offload.h"
 #include <unistd.h>
+#include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/select.h>
+#include <fcntl.h>
 
 #import "Minis-Swift.h"
 
@@ -192,6 +205,57 @@ static NSString *_Nullable noff_resolve_existing_input_path(NSString *path) {
     return nil;
 }
 
+// Read pipe-like stdin to EOF without the shared helper's 1 MB/truncation
+// behavior. TTY stdin keeps the old bounded-probe behavior so interactive
+// invocations do not hang waiting for EOF.
+static NSString *_Nullable model_read_stdin_utf8(int stdin_fd, NSString **errorOut) {
+    if (stdin_fd < 0) return nil;
+    const NSUInteger maxBytes = 64 * 1024 * 1024;
+    NSMutableData *data = [NSMutableData data];
+    struct stat st;
+    BOOL streamLike = fstat(stdin_fd, &st) == 0 &&
+        (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISREG(st.st_mode));
+    int savedFlags = -1;
+    if (!streamLike) {
+        fd_set fds;
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+        FD_ZERO(&fds);
+        FD_SET(stdin_fd, &fds);
+        if (select(stdin_fd + 1, &fds, NULL, NULL, &tv) <= 0) return nil;
+        savedFlags = fcntl(stdin_fd, F_GETFL);
+        if (savedFlags >= 0) (void)fcntl(stdin_fd, F_SETFL, savedFlags | O_NONBLOCK);
+    }
+
+    NSString *error = nil;
+    char buf[16384];
+    while (true) {
+        ssize_t n = read(stdin_fd, buf, sizeof(buf));
+        if (n > 0) {
+            [data appendBytes:buf length:(NSUInteger)n];
+            if (data.length > maxBytes) {
+                error = @"stdin input exceeds the 64 MiB model-use safety limit";
+                break;
+            }
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        if (!streamLike && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        error = [NSString stringWithFormat:@"failed to read stdin: %s", strerror(errno)];
+        break;
+    }
+
+    if (savedFlags >= 0) (void)fcntl(stdin_fd, F_SETFL, savedFlags);
+    if (error) {
+        if (errorOut) *errorOut = error;
+        return nil;
+    }
+    if (data.length == 0) return nil;
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text && errorOut) *errorOut = @"stdin input is not valid UTF-8";
+    return text;
+}
+
 // ── Subcommands ──
 
 static int cmd_list(int argc, char **argv, int stdout_fd, BOOL compact, BOOL quiet) {
@@ -239,7 +303,10 @@ static int cmd_search(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL 
 }
 
 static int cmd_run(int argc, char **argv, int stdin_fd, int stdout_fd, int stderr_fd,
-                    BOOL compact, BOOL quiet) {
+                    BOOL compact, BOOL quiet,
+                    NSString *callerSessionID, NSString *outputGuestPath,
+                    BOOL useExplicitSession,
+                    ModelUseOffloadCancellationCheck cancellationCheck) {
     NSString *modelIdOrName = noff_find_arg(argc, argv, "--model");
     if (!modelIdOrName) {
         NSDictionary *err = noff_json_error(TOOL_NAME, @"run",
@@ -355,7 +422,14 @@ static int cmd_run(int argc, char **argv, int stdin_fd, int stdout_fd, int stder
         inputJSON = [[NSString alloc] initWithData:textData encoding:NSUTF8StringEncoding];
     } else {
         // Try stdin
-        NSString *stdinContent = noff_read_stdin(stdin_fd);
+        NSString *stdinError = nil;
+        NSString *stdinContent = model_read_stdin_utf8(stdin_fd, &stdinError);
+        if (stdinError) {
+            NSDictionary *err = noff_json_error(TOOL_NAME, @"run",
+                                                 NOFF_ERR_INVALID_ARGS, stdinError);
+            noff_emit_json(stdout_fd, err, compact, quiet);
+            return NOFF_EXIT_ERROR;
+        }
         if (stdinContent && stdinContent.length > 0) {
             // Check if it's JSON (starts with { or [)
             NSString *trimmed = [stdinContent stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -457,41 +531,73 @@ static int cmd_run(int argc, char **argv, int stdin_fd, int stdout_fd, int stder
 
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
-    if (stream) {
-        // Streaming mode: write tokens directly to stdout
-        [ModelUseOffloadBridge runModelWithIdOrName:modelIdOrName
-                                    providerFilter:providerFilter
-                                         inputJSON:inputJSON
-                                      systemPrompt:systemPrompt
-                                         maxTokens:maxTokens
-                                       temperature:temperature
-                                    outputHostPath:outputHostPath
-                                          streamFd:stdout_fd
-                                         fsContext:noff_current_fs_context()
-                                        completion:^(NSDictionary *data, NSString *error) {
+    uint64_t invocation;
+    if (useExplicitSession) {
+        invocation = [ModelUseOffloadBridge runModelWithIdOrName:modelIdOrName
+                                                providerFilter:providerFilter
+                                                     inputJSON:inputJSON
+                                                  systemPrompt:systemPrompt
+                                                     maxTokens:maxTokens
+                                                   temperature:temperature
+                                                outputHostPath:outputHostPath
+                                                outputGuestPath:outputGuestPath
+                                                      streamFd:stream ? stdout_fd : -1
+                                              callerSessionId:callerSessionID
+                                                    completion:^(NSDictionary *data, NSString *error) {
             result = data;
             errorMsg = error;
             dispatch_semaphore_signal(sem);
         }];
     } else {
-        [ModelUseOffloadBridge runModelWithIdOrName:modelIdOrName
-                                    providerFilter:providerFilter
-                                         inputJSON:inputJSON
-                                      systemPrompt:systemPrompt
-                                         maxTokens:maxTokens
-                                       temperature:temperature
-                                    outputHostPath:outputHostPath
-                                          streamFd:-1
-                                         fsContext:noff_current_fs_context()
-                                        completion:^(NSDictionary *data, NSString *error) {
+        invocation = [ModelUseOffloadBridge runModelWithIdOrName:modelIdOrName
+                                                providerFilter:providerFilter
+                                                     inputJSON:inputJSON
+                                                  systemPrompt:systemPrompt
+                                                     maxTokens:maxTokens
+                                                   temperature:temperature
+                                                outputHostPath:outputHostPath
+                                                      streamFd:stream ? stdout_fd : -1
+                                                     fsContext:noff_current_fs_context()
+                                                    completion:^(NSDictionary *data, NSString *error) {
             result = data;
             errorMsg = error;
             dispatch_semaphore_signal(sem);
         }];
     }
 
-    // Wait with 5 minute timeout for model response
-    long waitErr = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC));
+    // Wait with 5 minute timeout for model response. Poll in small slices so
+    // migration cancellation can cancel the exact Swift task rather than
+    // abandoning provider work behind the CLI.
+    const int64_t sliceNs = 50 * (NSEC_PER_SEC / 1000);
+    const int64_t timeoutNs = 300 * NSEC_PER_SEC;
+    int64_t waitedNs = 0;
+    long waitErr = 1;
+    BOOL migrationCancelled = NO;
+    while (waitedNs < timeoutNs) {
+        if (cancellationCheck && cancellationCheck()) {
+            migrationCancelled = YES;
+            break;
+        }
+        waitErr = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, sliceNs));
+        if (waitErr == 0) break;
+        waitedNs += sliceNs;
+    }
+    if (migrationCancelled) {
+        [ModelUseOffloadBridge cancelRunWithInvocation:invocation];
+        // Give cooperative provider cancellation a bounded grace period. If a
+        // provider ignores cancellation the CLI still abandons the invocation
+        // explicitly instead of blocking the guest transport forever.
+        int64_t graceNs = 0;
+        while (waitErr != 0 && graceNs < 2 * NSEC_PER_SEC) {
+            waitErr = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, sliceNs));
+            graceNs += sliceNs;
+        }
+        NSDictionary *err = noff_json_error(TOOL_NAME, @"run",
+                                             NOFF_ERR_INTERNAL_ERROR,
+                                             @"model request cancelled");
+        noff_emit_json(stdout_fd, err, compact, quiet);
+        return 130;
+    }
 
     // [T-ish-offload-hang-audit] A timeout must be reported as a failure.
     //
@@ -508,6 +614,7 @@ static int cmd_run(int argc, char **argv, int stdin_fd, int stdout_fd, int stder
     // because a bridge that completes with no data looks identical. Mirrors
     // BrowserUseOffload.m's `waitErr != 0 || resultDict == nil` check.
     if (waitErr != 0) {
+        [ModelUseOffloadBridge cancelRunWithInvocation:invocation];
         NSDictionary *err = noff_json_error(TOOL_NAME, @"run",
                                              NOFF_ERR_INTERNAL_ERROR,
                                              @"model request timed out after 300s");
@@ -552,8 +659,12 @@ static int cmd_run(int argc, char **argv, int stdin_fd, int stdout_fd, int stder
 
 // ── Main handler ──
 
-static int model_use_handler(int argc, char **argv,
-                              int stdin_fd, int stdout_fd, int stderr_fd) {
+static int model_use_handler_impl(int argc, char **argv,
+                                  int stdin_fd, int stdout_fd, int stderr_fd,
+                                  NSString *callerSessionID,
+                                  NSString *outputGuestPath,
+                                  BOOL useExplicitSession,
+                                  ModelUseOffloadCancellationCheck cancellationCheck) {
     @autoreleasepool {
         if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
             noff_emit_help(stderr_fd, HELP_TEXT);
@@ -575,7 +686,16 @@ static int model_use_handler(int argc, char **argv,
 
         if ([subcmd isEqualToString:@"list"])    return cmd_list(argc, argv, stdout_fd, compact, quiet);
         if ([subcmd isEqualToString:@"search"])  return cmd_search(argc, argv, stdout_fd, stderr_fd, compact, quiet);
-        if ([subcmd isEqualToString:@"run"])     return cmd_run(argc, argv, stdin_fd, stdout_fd, stderr_fd, compact, quiet);
+        if ([subcmd isEqualToString:@"run"]) {
+            if (useExplicitSession && callerSessionID.length == 0) {
+                NSDictionary *err = noff_json_error(TOOL_NAME, @"run",
+                                                     NOFF_ERR_INVALID_ARGS,
+                                                     @"minis-model-use run requires an explicit caller session id; refusing unscoped model artifacts");
+                noff_emit_json(stdout_fd, err, compact, quiet);
+                return NOFF_EXIT_INVALID_ARGS;
+            }
+            return cmd_run(argc, argv, stdin_fd, stdout_fd, stderr_fd, compact, quiet, callerSessionID, outputGuestPath, useExplicitSession, cancellationCheck);
+        }
 
         noff_emit_help(stderr_fd, HELP_TEXT);
         NSDictionary *err = noff_json_error(TOOL_NAME, subcmd,
@@ -584,6 +704,23 @@ static int model_use_handler(int argc, char **argv,
         noff_emit_json(stdout_fd, err, compact, quiet);
         return NOFF_EXIT_INVALID_ARGS;
     }
+}
+
+int model_use_handler_explicit_session(int argc, char **argv,
+                                       int stdin_fd, int stdout_fd, int stderr_fd,
+                                       const char *caller_session_id,
+                                       const char *output_guest_path,
+                                       ModelUseOffloadCancellationCheck cancellation_check) {
+    NSString *sid = caller_session_id ? [NSString stringWithUTF8String:caller_session_id] : nil;
+    NSString *outGuest = output_guest_path ? [NSString stringWithUTF8String:output_guest_path] : nil;
+    return model_use_handler_impl(argc, argv, stdin_fd, stdout_fd, stderr_fd,
+                                  sid, outGuest, YES, cancellation_check);
+}
+
+int model_use_handler(int argc, char **argv,
+                      int stdin_fd, int stdout_fd, int stderr_fd) {
+    return model_use_handler_impl(argc, argv, stdin_fd, stdout_fd, stderr_fd,
+                                  nil, nil, NO, nil);
 }
 
 // ── Registration ──

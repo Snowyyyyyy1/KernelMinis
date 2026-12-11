@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on NativeOffloadUtils and SessionsOffloadBridge
+ * [OUTPUT]: provides minis-sessions-cli command behavior, legacy handler, and registration entry point
+ * [POS]: Objective-C transport implementation of the sessions offload within NativeOffloads
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 //
 //  SessionsOffload.m
 //  MinisApp
@@ -407,7 +413,7 @@ static int cmd_messages(int argc, char **argv, int stdout_fd, int stderr_fd,
 
 // ── Main handler ──
 
-static int sessions_handler(int argc, char **argv,
+int sessions_handler(int argc, char **argv,
                              int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

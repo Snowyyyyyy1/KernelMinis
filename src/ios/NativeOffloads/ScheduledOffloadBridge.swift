@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on AgentJobRegistry, ScheduledJobRunner, ChatStore, and explicit or legacy caller identity supplied by ScheduledOffload.m
+ * [OUTPUT]: provides scheduled-job creation/list/control operations for the Objective-C offload transport
+ * [POS]: Swift business bridge for minis-scheduled within NativeOffloads
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 //
 //  ScheduledOffloadBridge.swift
 //  MinisApp
@@ -54,16 +60,23 @@ private let logger = AppLogger(category: "ScheduledOffload")
         let disabled = (args["disabled"] as? Bool) ?? false
 
         // ── Target ───────────────────────────────────────────────────────
-        // [T-offload-caller-session] The chat that RAN the command, from the
-        // calling task's fs_context. mountedSessionIdSnapshot is only the chat
-        // that started a shell command last; with several chats running at
-        // once a default (follow-up) job could be filed under — and fire into
-        // — another chat. Same root cause as the browser crosstalk fix
-        // (T-browser-pool-caller-session, 9d5f9f7e8).
-        let callerFsContext = (args["caller_fs_context"] as? NSNumber)?.uint64Value ?? 0
-        let caller = ISHExecutionCoordinator.callerSessionId(fsContext: callerFsContext)
-        let callerSid = caller.sid
-        logger.info("[ScheduledOffload] create caller=\(callerSid?.prefix(8) ?? "nil") via=\(caller.source)")
+        // [T-offload-caller-session] The chat that RAN the command. The
+        // Swipterm adapter supplies it explicitly; the legacy iSH path still
+        // resolves the calling task's fs_context. mountedSessionIdSnapshot is
+        // only the chat that started a shell command last, so it must not be
+        // used as a correctness mechanism when several chats run at once.
+        let callerSid: String?
+        let callerSource: String
+        if str("caller_session_source") == "execution_context" {
+            callerSid = str("caller_session_id")
+            callerSource = "execution_context"
+        } else {
+            let callerFsContext = (args["caller_fs_context"] as? NSNumber)?.uint64Value ?? 0
+            let caller = ISHExecutionCoordinator.callerSessionId(fsContext: callerFsContext)
+            callerSid = caller.sid
+            callerSource = caller.source
+        }
+        logger.info("[ScheduledOffload] create caller=\(callerSid?.prefix(8) ?? "nil") via=\(callerSource)")
         // [T-scheduled-default-follow-up] Omitted --target means "this chat"
         // when a chat ran the command, and a new chat only when none did.
         let (targetRaw, targetDefaulted) = ScheduledTargetDelivery.resolveTarget(

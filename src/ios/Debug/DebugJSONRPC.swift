@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on Foundation, WebKit, UIKit, CloudKit, AVFoundation, SQLite3, DebugViewInspector, Stage1ExecutionRuntimeLocator, and the OpenMinis execution facade
+ * [OUTPUT]: provides DebugScreenshotBuffer, DebugSwiptermRunObservation, and DebugJSONRPC in-process JSON-RPC dispatch
+ * [POS]: central DEBUG-only diagnostics dispatcher in src/ios/Debug; handles view, filesystem, shell, backup, browser, and execution-validation RPC methods
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 #if DEBUG
 import Foundation
 import WebKit
@@ -95,6 +101,28 @@ final class DebugScreenshotBuffer: @unchecked Sendable {
     }
 }
 
+/// Thread-safe observation record for the DEBUG-only Swipterm validation RPC.
+/// Event callbacks can arrive from runtime pump tasks, so the RPC handler must
+/// not mutate captured local state directly.
+private final class DebugSwiptermRunObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var startedValue = false
+    private var compatibilityProcessIDValue: Int32 = 0
+
+    func markStarted(compatibilityProcessID: Int32) {
+        lock.lock()
+        startedValue = true
+        compatibilityProcessIDValue = compatibilityProcessID
+        lock.unlock()
+    }
+
+    func snapshot() -> (started: Bool, compatibilityProcessID: Int32) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (startedValue, compatibilityProcessIDValue)
+    }
+}
+
 final class DebugJSONRPC: @unchecked Sendable {
 
     private let inspector: DebugViewInspector
@@ -175,6 +203,10 @@ final class DebugJSONRPC: @unchecked Sendable {
             return try handleWriteFile(params: params)
         case "debug.shellExecute":
             return try await handleShellExecute(params: params)
+        case "debug.swiptermExecute":
+            return try await handleSwiptermExecute(params: params)
+        case "debug.swiptermEngine":
+            return SwiptermEngineStatus.snapshot()
         case "debug.appInfo":
             return handleAppInfo(params: params)
         case "debug.ish.memStats":
@@ -2290,6 +2322,119 @@ final class DebugJSONRPC: @unchecked Sendable {
         if stdoutCapped.truncated { resp["stdoutTruncatedFrom"] = stdoutCapped.originalCount }
         if stderrCapped.truncated { resp["stderrTruncatedFrom"] = stderrCapped.originalCount }
         return resp
+    }
+
+
+    /// DEBUG-only validation surface for the Swipterm execution facade. Unlike
+    /// `debug.shellExecute`, this method intentionally bypasses every legacy
+    /// ISH executor object and calls `MinisExecutionBackend.run` directly.
+    /// It exists so simulator validation can prove non-PTY pipe stdin,
+    /// separated stdout/stderr pipes, explicit session routing, timeout, and
+    /// cancellation without configuring a model provider.
+    private func handleSwiptermExecute(params: [String: Any]) async throws -> Any {
+        guard let command = params["command"] as? String, !command.isEmpty else {
+            throw RPCError(code: -32602, message: "Invalid params: 'command' is required")
+        }
+        let rawTimeout = (params["timeout"] as? NSNumber)?.doubleValue ?? 30
+        let timeout = max(1, min(120, rawTimeout))
+        let sessionId = params["sessionId"] as? String ?? "debug-swipterm-" + UUID().uuidString
+        let ownerId = params["ownerId"] as? String
+        let workingDirectory = params["workingDirectory"] as? String ?? "/root"
+        let environment = params["env"] as? [String: String] ?? [:]
+        let captureLimit = (params["captureLimit"] as? NSNumber)?.intValue
+
+        let stdinData: Data?
+        if let base64 = params["stdinBase64"] as? String {
+            guard let decoded = Data(base64Encoded: base64) else {
+                throw RPCError(code: -32602, message: "Invalid params: 'stdinBase64' is not valid base64")
+            }
+            stdinData = decoded
+        } else if let text = params["stdin"] as? String {
+            stdinData = Data(text.utf8)
+        } else {
+            stdinData = nil
+        }
+
+        let context = ExecutionContext(
+            sessionID: sessionId,
+            ownerID: ownerId,
+            workingDirectory: workingDirectory,
+            environment: environment
+        )
+        let request = ExecutionRequest(
+            context: context,
+            command: .shell(command),
+            stdin: stdinData.map(ExecutionStdin.data) ?? .none,
+            timeout: timeout,
+            captureLimit: captureLimit
+        )
+
+        try await Stage1ExecutionRuntimeLocator.ensureRuntime()
+        let backend = try Stage1ExecutionRuntimeLocator.backend()
+        let observation = DebugSwiptermRunObservation()
+        let startedAt = Date()
+        let runTask = Task<ExecutionResult, Error> {
+            try await backend.run(request) { event in
+                switch event {
+                case let .started(handle):
+                    observation.markStarted(compatibilityProcessID: handle.compatibilityProcessID)
+                case .stdout(_), .stderr(_):
+                    break
+                }
+            }
+        }
+
+        var interruptCount: Int?
+        if let rawCancelAfter = (params["cancelAfter"] as? NSNumber)?.doubleValue {
+            let cancelAfter = max(0, min(30, rawCancelAfter))
+            if cancelAfter > 0 {
+                let nanoseconds = UInt64(cancelAfter * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+            }
+            interruptCount = backend.interrupt(sessionID: sessionId, ownerID: ownerId)
+        }
+
+        let result = try await runTask.value
+        let duration = Date().timeIntervalSince(startedAt)
+        let observed = observation.snapshot()
+
+        let termination: String
+        switch result.termination {
+        case .exited(let status): termination = "exited(\(status))"
+        case .signaled(let signal): termination = "signaled(\(signal))"
+        case .timedOut: termination = "timedOut"
+        case .stopped: termination = "stopped"
+        case .abandonedAfterStop: termination = "abandonedAfterStop"
+        }
+
+        let stdoutCapped = Self.capRPCOutput(String(decoding: result.stdout, as: UTF8.self))
+        let stderrCapped = Self.capRPCOutput(String(decoding: result.stderr, as: UTF8.self))
+        var response: [String: Any] = [
+            "backend": "swipterm-facade",
+            "sessionId": sessionId,
+            "ownerId": ownerId ?? NSNull(),
+            "workingDirectory": workingDirectory,
+            "termination": termination,
+            "exitCode": result.exitCode,
+            "duration": duration,
+            "started": observed.started,
+            "pid": Int(observed.compatibilityProcessID),
+            "stdout": stdoutCapped.text,
+            "stderr": stderrCapped.text,
+            "stdoutBytes": result.stdout.count,
+            "stderrBytes": result.stderr.count,
+            "stdoutBytesDropped": result.stdoutBytesDropped,
+            "stderrBytesDropped": result.stderrBytesDropped,
+            "stdinBytes": stdinData?.count ?? 0,
+            "interruptCount": interruptCount ?? NSNull(),
+        ]
+        if stdoutCapped.truncated { response["stdoutTruncatedFrom"] = stdoutCapped.originalCount }
+        if stderrCapped.truncated { response["stderrTruncatedFrom"] = stderrCapped.originalCount }
+        if let probePath = params["hostProbePath"] as? String {
+            response["hostProbePath"] = probePath
+            response["hostProbeURL"] = await backend.hostURL(for: probePath, sessionID: sessionId)?.path ?? NSNull()
+        }
+        return response
     }
 
     /// Truncate an RPC output string to a serialization-safe size (UTF-16

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on Speech and AVFoundation frameworks plus NativeOffloadUtils
+ * [OUTPUT]: provides apple-speech command behavior, explicit host source override, legacy handler, and registration entry point
+ * [POS]: Objective-C implementation of the Speech offload within NativeOffloads
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 //
 //  SpeechOffload.m
 //  MinisApp
@@ -194,7 +200,12 @@ static int cmd_transcribe(int argc, char **argv, int stdout_fd, BOOL compact, BO
             return NOFF_EXIT_INVALID_ARGS;
         }
 
-        resolvedFilePath = resolved_audio_file_path(sourceArg);
+        // Migration adapter input: the visible --source value remains the
+        // guest logical path for output/errors, while this hidden value is
+        // the explicitly resolved host-backed input path. Legacy transport
+        // falls back to the original resolver.
+        resolvedFilePath = noff_find_arg(argc, argv, "--minis-host-source-path");
+        if (!resolvedFilePath) resolvedFilePath = resolved_audio_file_path(sourceArg);
         BOOL isDir = NO;
         if (!resolvedFilePath
             || ![[NSFileManager defaultManager] fileExistsAtPath:resolvedFilePath isDirectory:&isDir]
@@ -457,7 +468,7 @@ static int cmd_transcribe(int argc, char **argv, int stdout_fd, BOOL compact, BO
     return NOFF_EXIT_SUCCESS;
 }
 
-static int speech_handler(int argc, char **argv,
+int speech_handler(int argc, char **argv,
                            int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

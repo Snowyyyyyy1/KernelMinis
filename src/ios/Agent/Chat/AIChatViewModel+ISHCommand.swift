@@ -2,11 +2,95 @@ import Foundation
 
 private let logger = AppLogger(category: "AIChatVM")
 
-// MARK: - Command Execution (ISHShellExecutor)
+// MARK: - Facade shell compatibility helpers
+
+/// Main-queue hop for line callbacks. The backend invokes event sinks from
+/// pipe-pump contexts, while legacy callers mutate MainActor message state
+/// synchronously. The queue hop preserves event order because all events for
+/// one run are serialized before they reach this adapter.
+private final class Stage1MainActorLineCallback: @unchecked Sendable {
+    private let callback: (String) -> Void
+
+    init(_ callback: @escaping (String) -> Void) {
+        self.callback = callback
+    }
+
+    func callAsFunction(_ line: String) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { self.callback(line) }
+        }
+    }
+}
+
+/// PID callbacks are rare, but still must run on the main actor because they
+/// mutate published view-model state. The box is @unchecked Sendable so it can
+/// cross the adapter's @Sendable callback boundary while marshalling every
+/// invocation.
+private final class Stage1MainActorInt32Callback: @unchecked Sendable {
+    private let callback: (Int32) -> Void
+
+    init(_ callback: @escaping (Int32) -> Void) {
+        self.callback = callback
+    }
+
+    func callAsFunction(_ value: Int32) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { self.callback(value) }
+        }
+    }
+}
+
+/// Caller-side in-flight mirror used only for the Stop button's "is there
+/// anything to stop?" check. Cancellation itself is always dispatched through
+/// the facade backend; this mirror avoids adding a new introspection method to
+/// worker 12's frozen public protocol.
+final class Stage1ShellExecutionRegistry: @unchecked Sendable {
+    static let shared = Stage1ShellExecutionRegistry()
+
+    private struct Entry {
+        let sessionID: String
+        let ownerID: String?
+    }
+
+    private let lock = NSLock()
+    private var entries: [UUID: Entry] = [:]
+
+    func begin(sessionID: String, ownerID: String?) -> UUID {
+        let id = UUID()
+        lock.lock()
+        entries[id] = Entry(sessionID: sessionID, ownerID: ownerID)
+        lock.unlock()
+        return id
+    }
+
+    func end(_ id: UUID) {
+        lock.lock()
+        entries.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func removeSession(_ sessionID: String) {
+        lock.lock()
+        entries = entries.filter { $0.value.sessionID != sessionID }
+        lock.unlock()
+    }
+
+    func contains(sessionID: String, ownerID: String?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.values.contains { entry in
+            guard entry.sessionID == sessionID else { return false }
+            guard let ownerID else { return true }
+            return (entry.ownerID ?? entry.sessionID) == ownerID
+        }
+    }
+}
+
+// MARK: - Command Execution (execution facade)
 
 extension AIChatViewModel {
 
-    // MARK: - Command Execution (ISHShellExecutor)
+    // MARK: - Command Execution (execution facade)
 
     /// Result of command execution containing output text and exit code.
     struct CommandResult {
@@ -14,11 +98,11 @@ extension AIChatViewModel {
         let exitCode: Int
     }
 
-    /// Execute a command via ISHExecutionCoordinator (serialized, mount-safe).
+    /// Execute a command through the execution facade.
     /// Returns clean stdout+stderr output without any TTY artifacts, plus the exit code.
     func executeCommand(_ command: String, timeout: TimeInterval? = nil, lineCallback: @escaping (String) -> Void) async throws -> CommandResult {
         let effectiveTimeout = timeout ?? defaultCommandTimeout
-        logger.info("Executing command via coordinator (timeout: \(Int(effectiveTimeout))s): \(command)")
+        logger.info("Executing command via execution backend (timeout: \(Int(effectiveTimeout))s): \(command)")
 
         // [T-p2-shared-workspace] A helper's shell runs in its parent's bucket.
         guard let sid = fsSessionId else {
@@ -55,12 +139,56 @@ extension AIChatViewModel {
                                          lineCallback: lineCallback)
     }
 
+    /// Run one shell script through the validated legacy-compatibility adapter.
+    /// The explicit context is
+    /// the workspace session (`sid`); `ownerId` identifies the chat/agent that
+    /// issued it for owner-scoped Stop selection.
+    private func runBackendShell(
+        _ command: String,
+        sessionId sid: String,
+        ownerId: String?,
+        timeout: TimeInterval,
+        lineCallback: @escaping (String) -> Void,
+        pidCallback: @escaping (Int32) -> Void
+    ) async throws -> LegacyISHCommandResult {
+        let backend = try Stage1ExecutionRuntimeLocator.backend()
+        // EnvVarStore is MainActor/keychain backed. Snapshot it here and make
+        // the adapter provider capture only the resulting value dictionary.
+        let environment = Stage1ExecutionEnvironment.mergingCustom(EnvVarStore.shared.allAsDict())
+        let adapter = LegacyISHExecutionAdapter(
+            backend: backend,
+            environmentProvider: { environment },
+            defaultTimeout: timeout,
+            stopAbandonGrace: Stage1ExecutionRuntimeLocator.stopAbandonGrace
+        )
+        let registrationID = Stage1ShellExecutionRegistry.shared.begin(sessionID: sid, ownerID: ownerId)
+        defer { Stage1ShellExecutionRegistry.shared.end(registrationID) }
+
+        let lines = Stage1MainActorLineCallback(lineCallback)
+        let pids = Stage1MainActorInt32Callback(pidCallback)
+        return try await adapter.execute(
+            sessionId: sid,
+            command: command,
+            timeout: timeout,
+            ownerId: ownerId,
+            workingDirectory: "/root",
+            lineCallback: { line in lines(line) },
+            pidCallback: { pid in pids(pid) }
+        )
+    }
+
     /// Executor adapter handing OnDemandBash a way to run guest commands.
     private func ishExecutor(sessionId sid: String) -> OnDemandBash.Executor {
-        OnDemandBash.Executor(run: { command, timeout in
-            let r = try? await ISHExecutionCoordinator.shared.execute(
-                sessionId: sid, command: command, timeout: timeout,
-                lineCallback: { _ in }, pidCallback: { _ in })
+        OnDemandBash.Executor(run: { [weak self] command, timeout in
+            guard let self else { return -1 }
+            let r = try? await self.runBackendShell(
+                command,
+                sessionId: sid,
+                ownerId: nil,
+                timeout: timeout,
+                lineCallback: { _ in },
+                pidCallback: { _ in }
+            )
             return r?.exitCode ?? -1
         })
     }
@@ -143,32 +271,17 @@ extension AIChatViewModel {
         // may never be scheduled, which is the main path we need to cover. An
         // `await` on the error path is structured and always runs. `exitCode`
         // stays nil so the entry records an abort, not a fake exit status.
-        let result: ISHCommandResult
+        let result: LegacyISHCommandResult
         do {
-            result = try await ISHExecutionCoordinator.shared.execute(
+            result = try await runBackendShell(
+                command,
                 sessionId: sid,
-                command: command,
-                timeout: effectiveTimeout,
                 // [T-shell-stop-owner] Filed under the shared workspace (`sid`)
                 // but owned by THIS session, so its Stop kills only its own.
                 ownerId: sessionId,
-                // ISHShellExecutor dispatches every line on the main queue
-                // already (ISHShellExecutor.m:780/812), so we're guaranteed to
-                // run on the main thread here. Calling the MainActor-isolated
-                // closure synchronously via `assumeIsolated` avoids spawning a
-                // fresh `Task { @MainActor in ... }` per line — that wrapper
-                // used to pile up behind high-volume output (one MainActor job
-                // per line) and starve other MainActor work such as
-                // BrowserUseOffloadBridge's semaphore signal, causing
-                // execute_js/navigate to hang inside a Python subprocess.
-                lineCallback: { line in
-                    MainActor.assumeIsolated { lineCallback(line) }
-                },
+                timeout: effectiveTimeout,
+                lineCallback: lineCallback,
                 pidCallback: { [weak self] pid in
-                    // Unlike lineCallback, pidCallback is invoked from the
-                    // coordinator actor context (not the main queue), so we
-                    // can't MainActor.assumeIsolated here. It only fires 1-2
-                    // times per command so a Task hop is fine.
                     Task { @MainActor in
                         self?.runningCommandPid = pid
                         self?.commandStartTime = pid > 0 ? Date() : nil

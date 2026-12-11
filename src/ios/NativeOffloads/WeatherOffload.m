@@ -14,6 +14,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "WeatherOffload.h"
 #import <CoreLocation/CoreLocation.h>
 #import "NativeOffloadUtils.h"
 #import "Minis-Swift.h"
@@ -135,7 +136,7 @@ static CLLocation *get_location_sync(int argc, char **argv) {
     return delegate.location;
 }
 
-static int weather_handler(int argc, char **argv,
+int weather_handler(int argc, char **argv,
                             int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

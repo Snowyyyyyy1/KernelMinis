@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		57D230000000000000000201 /* SwiptermKit in Frameworks */ = {isa = PBXBuildFile; productRef = 57D230000000000000000A01 /* SwiptermKit */; };
+		57D230000000000000000202 /* SwiptermKernel in Frameworks */ = {isa = PBXBuildFile; productRef = 57D230000000000000000A02 /* SwiptermKernel */; };
+		57D230000000000000000211 /* LowMediumOffloadMigration.m in Sources */ = {isa = PBXBuildFile; fileRef = 57D230000000000000000214 /* LowMediumOffloadMigration.m */; };
+		57D230000000000000000212 /* CriticalOffloadMigration.m in Sources */ = {isa = PBXBuildFile; fileRef = 57D230000000000000000216 /* CriticalOffloadMigration.m */; };
+		57D230000000000000000217 /* HighOffloadMigrationAdapters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57D230000000000000000218 /* HighOffloadMigrationAdapters.swift */; };
 		21FED4B7BB6F6D9476C9992E /* VoiceProvider+System.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88993FC8E3F0199C6638F664 /* VoiceProvider+System.swift */; };
 		241D530017827D7F0EB604DE /* VoiceProviderFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2941B643B8A2F048A2B154E /* VoiceProviderFactory.swift */; };
 		2A4FD49F872431D703328384 /* VoiceOutputPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 424510790AF3FB2452D3CCE3 /* VoiceOutputPlayer.swift */; };
@@ -1124,6 +1129,11 @@
 		E5KIMIUI2 /* KimiDeviceLoginSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KimiDeviceLoginSheet.swift; sourceTree = "<group>"; };
 		E5KVC0013 /* SafeKVCSetTrue.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SafeKVCSetTrue.m; sourceTree = "<group>"; };
 		E5KVC0014 /* SafeKVCSetTrue.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SafeKVCSetTrue.h; sourceTree = "<group>"; };
+		57D230000000000000000213 /* LowMediumOffloadMigration.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LowMediumOffloadMigration.h; sourceTree = "<group>"; };
+		57D230000000000000000214 /* LowMediumOffloadMigration.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LowMediumOffloadMigration.m; sourceTree = "<group>"; };
+		57D230000000000000000215 /* CriticalOffloadMigration.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CriticalOffloadMigration.h; sourceTree = "<group>"; };
+		57D230000000000000000216 /* CriticalOffloadMigration.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = CriticalOffloadMigration.m; sourceTree = "<group>"; };
+		57D230000000000000000218 /* HighOffloadMigrationAdapters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighOffloadMigrationAdapters.swift; sourceTree = "<group>"; };
 		E5L000011 /* FFmpegOffload.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FFmpegOffload.h; sourceTree = "<group>"; };
 		E5L000012 /* FFmpegOffload.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FFmpegOffload.m; sourceTree = "<group>"; };
 		E5L100011 /* NativeOffloadUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = NativeOffloadUtils.h; sourceTree = "<group>"; };
@@ -1452,6 +1462,22 @@
 			);
 			target = BB1000070F700000000000AA /* MinisTests */;
 		};
+		57D230000000000000000302 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				".build",
+				"Package.swift",
+				"CLAUDE.md",
+				"Tests",
+				"Sources/facade-smoke",
+				"OffloadBridge/Package.swift",
+				"OffloadBridge/CLAUDE.md",
+				"OffloadBridge/README.md",
+				"OffloadBridge/MIGRATION.md",
+				"OffloadBridge/Validation",
+			);
+			target = E51000040 /* Minis */;
+		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -1463,6 +1489,7 @@
 		E5MDSYNC00000000000000A1 /* Markdown */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Markdown; sourceTree = "<group>"; };
 		E5TH00012 /* MinisTestHost */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = MinisTestHost; sourceTree = "<group>"; };
 		E5V3SYNC00000000000000A1 /* CollectionViewMessageListV3 */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = CollectionViewMessageListV3; sourceTree = "<group>"; };
+		57D230000000000000000301 /* Execution */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (57D230000000000000000302 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (".build", Tests, "Sources/facade-smoke", "OffloadBridge/Validation", ); path = Execution; sourceTree = "<group>"; };
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1484,6 +1511,8 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				57D230000000000000000201 /* SwiptermKit in Frameworks */,
+				57D230000000000000000202 /* SwiptermKernel in Frameworks */,
 				AA9C2BF92F65996900F41633 /* SwiftMath in Frameworks */,
 				AAF00F012F50A00000049557 /* FFmpeg.framework in Frameworks */,
 				RCL000010 /* Rclone.xcframework in Frameworks */,
@@ -1713,6 +1742,7 @@
 				E5D000030 /* Views */,
 				E52000030 /* Providers */,
 				E5W000010 /* WebApp */,
+				57D230000000000000000301 /* Execution */,
 				E5B000030 /* iSH */,
 				E5L000030 /* NativeOffloads */,
 				E54000030 /* Debug */,
@@ -2194,6 +2224,11 @@
 				E5L200100 /* RemindersOffload.h */,
 				E5L200101 /* RemindersOffload.m */,
 				E5L2000F3 /* ModelUseOffloadBridge.swift */,
+				57D230000000000000000213 /* LowMediumOffloadMigration.h */,
+				57D230000000000000000214 /* LowMediumOffloadMigration.m */,
+				57D230000000000000000215 /* CriticalOffloadMigration.h */,
+				57D230000000000000000216 /* CriticalOffloadMigration.m */,
+				57D230000000000000000218 /* HighOffloadMigrationAdapters.swift */,
 			);
 			path = NativeOffloads;
 			sourceTree = "<group>";
@@ -2763,6 +2798,7 @@
 				E51000041 /* Sources */,
 				E51000020 /* Frameworks */,
 				E51000042 /* Resources */,
+				57D230000000000000000403 /* Package Swipterm Root Image */,
 				AA26BD2D2F2E659300AECF2D /* Copy Alpine Rootfs */,
 				AAF00F032F50A00000049557 /* Embed Frameworks */,
 				E5E000060 /* Embed Foundation Extensions */,
@@ -2776,6 +2812,7 @@
 				E5FP00080 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
+				57D230000000000000000301 /* Execution */,
 				AA0838CB2F3CA8A900049557 /* Terminal */,
 				E5ACVSYNC0000000000000A1 /* AIChatView */,
 				E5CVSYNC00000000000000A1 /* ContentView */,
@@ -2784,6 +2821,8 @@
 			);
 			name = Minis;
 			packageProductDependencies = (
+				57D230000000000000000A01 /* SwiptermKit */,
+				57D230000000000000000A02 /* SwiptermKernel */,
 				E52000021 /* SwiftAnthropic */,
 				E5M000021 /* cmark-gfm */,
 				E5M000022 /* cmark-gfm-extensions */,
@@ -2917,6 +2956,7 @@
 			);
 			mainGroup = E51000030;
 			packageReferences = (
+				57D230000000000000000A00 /* XCLocalSwiftPackageReference "../../deps/kernelminis-engine" */,
 				E52000020 /* XCRemoteSwiftPackageReference "SwiftAnthropic" */,
 				E5M000020 /* XCRemoteSwiftPackageReference "swift-cmark" */,
 				E5X000020 /* XCRemoteSwiftPackageReference "SwiftMath" */,
@@ -3065,6 +3105,21 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "# [T-ios-strip-vad-symbols] Strip local symbols from the prebuilt\n# RealTimeCutVADCXXLibrary framework (RealTimeCutVADLibrary SPM package).\n#\n# WHY: the upstream xcframework ships unstripped. It statically links a full\n# ONNX Runtime + MLAS kernel set, so the arm64 binary is ~26MB of which ~9MB is\n# nothing but local symbols the app can never call. `strip -x` discards ONLY\n# local symbols; all 3610 global exports (_OrtGetApiBase, _MlasGemm*, the\n# Obj-C/C++ entry points) survive, so dynamic linking is unaffected.\n#\n# WHY THIS PHASE RUNS LAST (after Embed Frameworks):\n# This framework comes from an SPM binaryTarget, and Xcode embeds those by\n# copying STRAIGHT FROM THE PACKAGE ARTIFACT DIRECTORY\n# ($BUILD_DIR/../../SourcePackages/artifacts/...), not from $BUILT_PRODUCTS_DIR.\n# Verified empirically: stripping the $BUILT_PRODUCTS_DIR copy before the embed\n# left the .app copy untouched at the original 26.45MB, because that copy is\n# never the source. So the strip has to happen on the binary already inside\n# .app/Frameworks, which necessarily means after the embed phase.\n#\n# WHY WE RE-SIGN HERE (and why that is unavoidable):\n# Xcode signs an embedded framework as part of the copy. Modifying the Mach-O\n# afterwards invalidates that signature, and nothing downstream re-signs the\n# framework for us, so this script must do it. That is a deliberate deviation\n# from \"strip before the copy and let Xcode's codesign-on-copy handle it\" —\n# which is the tidier pattern but simply does not apply to SPM binaryTargets.\n# The re-sign is narrow: same ${EXPANDED_CODE_SIGN_IDENTITY} the app itself\n# uses, no entitlements (the framework has none — verified with\n# `codesign -d --entitlements`), and only this one framework is touched. The\n# app bundle's own signature is applied after all build phases, so re-signing a\n# nested framework here is seen by that final pass, and\n# `codesign --verify --deep --strict` passes on the result.\n#\n# Release only: Debug keeps full symbols so the framework stays debuggable.\n# The gate is $CONFIGURATION rather than runOnlyForDeploymentPostprocessing,\n# because that field means \"only during install/archive\" and would skip a plain\n# `xcodebuild -configuration Release` build.\nset -eu\nif [ \"${CONFIGURATION}\" != \"Release\" ]; then\n  echo \"note: skipping VAD strip (CONFIGURATION=${CONFIGURATION}, Release only)\"\n  exit 0\nfi\nFW=\"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/RealTimeCutVADCXXLibrary.framework\"\nBIN=\"$FW/RealTimeCutVADCXXLibrary\"\nif [ ! -f \"$BIN\" ]; then\n  echo \"note: $BIN not present — nothing to strip\"\n  exit 0\nfi\nif [ \"$(/usr/bin/nm \"$BIN\" 2>/dev/null | wc -l)\" -le \"$(/usr/bin/nm -g \"$BIN\" 2>/dev/null | wc -l)\" ]; then\n  echo \"note: $BIN already stripped — skipping\"\n  exit 0\nfi\nBEFORE=$(/usr/bin/stat -f%z \"$BIN\")\n/usr/bin/strip -x \"$BIN\"\nAFTER=$(/usr/bin/stat -f%z \"$BIN\")\n# Re-sign: stripping invalidated the signature Xcode applied during the copy.\nif [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ] && [ \"${CODE_SIGNING_REQUIRED:-YES}\" != \"NO\" ]; then\n  /usr/bin/codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" ${OTHER_CODE_SIGN_FLAGS:-} --preserve-metadata=identifier,flags --timestamp=none \"$FW\"\n  echo \"note: re-signed $FW with ${EXPANDED_CODE_SIGN_IDENTITY_NAME:-$EXPANDED_CODE_SIGN_IDENTITY}\"\nelse\n  echo \"note: code signing disabled — skipped re-sign\"\nfi\necho \"note: stripped VAD framework ($BEFORE -> $AFTER bytes)\"\n";
+		};
+		57D230000000000000000403 /* Package Swipterm Root Image */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Package Swipterm Root Image";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/../../scripts/package_swipterm_root_image.sh\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -3365,6 +3420,9 @@
 				E5L2000F2 /* ModelUseOffload.m in Sources */,
 				E5L200102 /* RemindersOffload.m in Sources */,
 				E5L2000F4 /* ModelUseOffloadBridge.swift in Sources */,
+				57D230000000000000000211 /* LowMediumOffloadMigration.m in Sources */,
+				57D230000000000000000212 /* CriticalOffloadMigration.m in Sources */,
+				57D230000000000000000217 /* HighOffloadMigrationAdapters.swift in Sources */,
 				E5D00037 /* AgentLoopModelsView.swift in Sources */,
 				E54000001 /* DebugServer.swift in Sources */,
 				E54000AB1 /* DebugAuth.swift in Sources */,
@@ -4125,7 +4183,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "Share to Minis";
+				INFOPLIST_KEY_CFBundleDisplayName = "Share to KernelMinis";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -4152,7 +4210,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "Share to Minis";
+				INFOPLIST_KEY_CFBundleDisplayName = "Share to KernelMinis";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -4405,6 +4463,13 @@
 		};
 /* End XCConfigurationList section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		57D230000000000000000A00 /* XCLocalSwiftPackageReference "../../deps/kernelminis-engine" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../../deps/kernelminis-engine";
+		};
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCRemoteSwiftPackageReference section */
 		B318C2F47DB3F301A17E49BE /* XCRemoteSwiftPackageReference "RealTimeCutVADLibrary" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -4441,6 +4506,16 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		57D230000000000000000A01 /* SwiptermKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 57D230000000000000000A00 /* XCLocalSwiftPackageReference "../../deps/kernelminis-engine" */;
+			productName = SwiptermKit;
+		};
+		57D230000000000000000A02 /* SwiptermKernel */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 57D230000000000000000A00 /* XCLocalSwiftPackageReference "../../deps/kernelminis-engine" */;
+			productName = SwiptermKernel;
+		};
 		C42120806C66A2C804F89620 /* RealTimeCutVADLibrary */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = B318C2F47DB3F301A17E49BE /* XCRemoteSwiftPackageReference "RealTimeCutVADLibrary" */;

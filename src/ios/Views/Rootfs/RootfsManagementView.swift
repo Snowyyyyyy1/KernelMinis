@@ -5,20 +5,26 @@
 //  UI for managing rootfs (reset, backup, restore)
 //
 
+/**
+ * [INPUT]: depends on RootImageManager for sparse-image state and destructive reset operations, and on SwiftUI for presentation
+ * [OUTPUT]: exports RootfsManagementView, RootfsManagementViewModel, and ContainerNetworkSection
+ * [POS]: settings UI for the opaque Swipterm root image; it does not browse ext4 as a host directory
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 import SwiftUI
 
 struct RootfsManagementView: View {
     @StateObject private var viewModel = RootfsManagementViewModel()
-    @State private var showFileBrowser = false
 
     var body: some View {
         List {
             Section("Status") {
                 HStack {
                     // The label used to be a hardcoded Text("Installed"), which
-                    // read as a claim rather than a field name: with no rootfs
+                    // read as a claim rather than a field name: with no root image
                     // present the row said "Installed ❌", contradicting both the
-                    // icon and the "Install Rootfs" action right below it. Use a
+                    // icon and the "Install Root Image" action right below it. Use a
                     // neutral field name and put the state in the value.
                     Text("Status")
                     Spacer()
@@ -30,7 +36,7 @@ struct RootfsManagementView: View {
 
                 if viewModel.isInstalled {
                     HStack {
-                        Text("Size")
+                        Text("Allocated Size")
                         Spacer()
                         if viewModel.rootfsSize > 0 {
                             Text(viewModel.formattedSize)
@@ -54,26 +60,12 @@ struct RootfsManagementView: View {
             }
 
             if viewModel.isInstalled {
-                Section("Browse") {
-                    Button(action: { showFileBrowser = true }) {
-                        Label {
-                            Text("Browse Files")
-                        } icon: {
-                            Image(systemName: "folder.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.white)
-                                .frame(width: 21, height: 21)
-                                .background(.blue, in: Circle())
-                        }
-                    }
-                }
-
                 MirrorsSectionView()
             }
 
-            // [T-ios-aojit] AOT-compiled JIT images for the Shell Container.
+            // Swipterm engine: AOJIT images are iSH-only, so this build reports SwiptermKit's own AOT blocks and JIT.
             if viewModel.isInstalled {
-                AOJITSettingsSection()
+                SwiptermEngineSection()
             }
 
             // [T-container-network-dns GH#396]
@@ -83,7 +75,7 @@ struct RootfsManagementView: View {
                 if !viewModel.isInstalled {
                     Button(action: { viewModel.install() }) {
                         Label {
-                            Text("Install Rootfs")
+                            Text("Install Root Image")
                         } icon: {
                             Image(systemName: "arrow.down.circle.fill")
                                 .font(.system(size: 9))
@@ -96,7 +88,7 @@ struct RootfsManagementView: View {
                 } else {
                     Button(action: { viewModel.showResetConfirmation = true }) {
                         Label {
-                            Text("Reset Rootfs")
+                            Text("Reset Root Image")
                         } icon: {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 9))
@@ -157,31 +149,31 @@ struct RootfsManagementView: View {
 
             Section("Info") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("About Rootfs")
+                    Text("About the Root Image")
                         .font(.headline)
 
-                    Text("The rootfs contains the Alpine Linux filesystem. Resetting will delete all data and restore to factory state.")
+                    Text("The root image contains the Alpine Linux filesystem as an opaque sparse ext4 image. Resetting replaces the installed image with a fresh seed; guest data inside the replaced image becomes inaccessible to the app.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
-                    Text("• Reset: Delete everything\n• Backup: Save /root directory\n• Restore: Recover saved data")
+                    Text("• Reset: shut down, quarantine the old image, and install a fresh sparse image\n• Backup: export /root only when the runtime export hook is available\n• Quarantine: retained for recovery/forensics, not mounted or browsed")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
             }
         }
-        .navigationTitle("Rootfs Management")
+        .navigationTitle("Root Image Management")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             viewModel.refresh()
         }
-        .alert("Reset Rootfs?", isPresented: $viewModel.showResetConfirmation) {
+        .alert("Reset Root Image?", isPresented: $viewModel.showResetConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Reset", role: .destructive) {
                 viewModel.resetRootfs(keepUserData: false)
             }
         } message: {
-            Text("This will delete the entire rootfs. All data will be lost. The app will need to restart to reinstall.")
+            Text("This destructively replaces the root image. Guest data inside the current image will no longer be available to the app. The old image is quarantined rather than deleted, but it is not a user-data backup.")
         }
         .alert("Reset with Backup?", isPresented: $viewModel.showResetWithBackupConfirmation) {
             Button("Cancel", role: .cancel) {}
@@ -189,12 +181,7 @@ struct RootfsManagementView: View {
                 viewModel.resetRootfs(keepUserData: true)
             }
         } message: {
-            Text("This will backup your /root directory, then reset the rootfs. You can restore the backup later.")
-        }
-        .sheet(isPresented: $showFileBrowser) {
-            NavigationStack {
-                FileBrowserView(rootPath: RootfsManager.shared.dataPath, rootLabel: "/")
-            }
+            Text("This attempts to export /root through the runtime file-system hook, then destructively resets the root image. If the export hook is unavailable, the reset is not started.")
         }
     }
 }
@@ -213,7 +200,7 @@ class RootfsManagementViewModel: ObservableObject {
     private var backupURL: URL?
 
     var rootfsPath: String {
-        RootfsManager.shared.rootfsPath.path
+        RootImageManager.shared.rootImagePath.path
     }
 
     var formattedSize: String {
@@ -221,12 +208,12 @@ class RootfsManagementViewModel: ObservableObject {
     }
 
     func refresh() {
-        isInstalled = RootfsManager.shared.isInstalled
+        isInstalled = RootImageManager.shared.isInstalled
 
         if isInstalled {
             DispatchQueue.global(qos: .utility).async {
                 do {
-                    let size = try RootfsManager.shared.getRootfsSize()
+                    let size = try RootImageManager.shared.diskUsage().allocatedBytes
                     DispatchQueue.main.async {
                         self.rootfsSize = size
                     }
@@ -239,21 +226,21 @@ class RootfsManagementViewModel: ObservableObject {
 
     func install() {
         isProcessing = true
-        statusMessage = "Installing rootfs..."
+        statusMessage = "Installing root image..."
         resultMessage = nil
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Task.detached(priority: .userInitiated) {
             do {
-                try RootfsManager.shared.installIfNeeded()
+                try await RootImageManager.shared.installIfNeeded()
 
-                DispatchQueue.main.async {
+                await MainActor.run {
                     self.isProcessing = false
                     self.lastOperationSuccess = true
-                    self.resultMessage = "✅ Rootfs installed successfully"
+                    self.resultMessage = "✅ Root image installed successfully"
                     self.refresh()
                 }
             } catch {
-                DispatchQueue.main.async {
+                await MainActor.run {
                     self.isProcessing = false
                     self.lastOperationSuccess = false
                     self.resultMessage = "❌ Installation failed: \(error.localizedDescription)"
@@ -264,29 +251,24 @@ class RootfsManagementViewModel: ObservableObject {
 
     func resetRootfs(keepUserData: Bool) {
         isProcessing = true
-        statusMessage = keepUserData ? "Backing up and resetting..." : "Resetting rootfs..."
+        statusMessage = keepUserData ? "Exporting /root and resetting..." : "Resetting root image..."
         resultMessage = nil
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Task.detached(priority: .userInitiated) {
             do {
-                let backup = try RootfsManager.shared.reset(keepUserData: keepUserData)
-
-                DispatchQueue.main.async {
+                let backup = try await RootImageManager.shared.reset(keepUserData: keepUserData)
+                await MainActor.run {
                     self.isProcessing = false
                     self.lastOperationSuccess = true
                     self.backupURL = backup
                     self.hasBackup = backup != nil
-
-                    if keepUserData {
-                        self.resultMessage = "✅ Rootfs reset with backup created"
-                    } else {
-                        self.resultMessage = "✅ Rootfs reset complete. Restart app to reinstall."
-                    }
-
+                    self.resultMessage = keepUserData
+                        ? "✅ Root image reset after /root export"
+                        : "✅ Root image reset; old image quarantined"
                     self.refresh()
                 }
             } catch {
-                DispatchQueue.main.async {
+                await MainActor.run {
                     self.isProcessing = false
                     self.lastOperationSuccess = false
                     self.resultMessage = "❌ Reset failed: \(error.localizedDescription)"
@@ -305,18 +287,17 @@ class RootfsManagementViewModel: ObservableObject {
         statusMessage = "Restoring user data..."
         resultMessage = nil
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Task.detached(priority: .userInitiated) {
             do {
-                try RootfsManager.shared.restoreUserData(from: backupURL)
-
-                DispatchQueue.main.async {
+                try await RootImageManager.shared.restoreUserData(from: backupURL)
+                await MainActor.run {
                     self.isProcessing = false
                     self.lastOperationSuccess = true
                     self.resultMessage = "✅ User data restored successfully"
                     self.refresh()
                 }
             } catch {
-                DispatchQueue.main.async {
+                await MainActor.run {
                     self.isProcessing = false
                     self.lastOperationSuccess = false
                     self.resultMessage = "❌ Restore failed: \(error.localizedDescription)"

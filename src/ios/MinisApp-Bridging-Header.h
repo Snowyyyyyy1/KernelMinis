@@ -5,6 +5,13 @@
 //  Bridging header for importing C code into Swift
 //
 
+/**
+ * [INPUT]: depends on C/Objective-C public headers from iSH, Shared, and NativeOffloads
+ * [OUTPUT]: exposes the existing C/Objective-C APIs, including offload migration adapter types, to Swift in the Minis app target
+ * [POS]: the target-wide Swift/Objective-C import surface; it declares visibility only and owns no runtime behavior
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 #ifndef MinisApp_Bridging_Header_h
 #define MinisApp_Bridging_Header_h
 
@@ -35,6 +42,8 @@
 #import "OpenOffload.h"
 #import "ClipboardOffload.h"
 #import "AlarmOffload.h"
+#import "LowMediumOffloadMigration.h"
+#import "CriticalOffloadMigration.h"
 
 // Auto Touch (debug-only simulated touch/scroll/input)
 #import "AutoTouch.h"

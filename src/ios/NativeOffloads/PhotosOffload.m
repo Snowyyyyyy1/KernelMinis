@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on Photos/PhotoKit frameworks and NativeOffloadUtils
+ * [OUTPUT]: provides apple-photos command behavior, explicit host path overrides, legacy handler, and registration entry point
+ * [POS]: Objective-C implementation of the Photos offload within NativeOffloads
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 //
 //  PhotosOffload.m
 //  MinisApp
@@ -608,7 +614,11 @@ static int cmd_export(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL 
                         componentsJoinedByString:@"_"];
 
     NSString *guestDir = @"/var/minis/offloads";
-    NSString *hostDir = noff_resolve_host_path(guestDir);
+    // Migration adapter input: an explicit host backing directory resolved
+    // from OffloadExecutionContext. Legacy transport leaves it absent and keeps
+    // the original fakefs resolver behavior.
+    NSString *hostDirOverride = noff_find_arg(argc, argv, "--minis-host-offloads-dir");
+    NSString *hostDir = hostDirOverride ?: noff_resolve_host_path(guestDir);
 
     // Ensure host directory exists
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -648,8 +658,9 @@ static int cmd_export(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL 
         NSString *ext = [origFilename pathExtension];
         if (ext.length == 0) ext = isVideo ? @"mov" : @"heic";
 
-        NSString *guestPath = [NSString stringWithFormat:@"%@/%@.%@", guestDir, safeId, ext.lowercaseString];
-        NSString *hostPath = noff_resolve_host_path(guestPath);
+        NSString *fileName = [NSString stringWithFormat:@"%@.%@", safeId, ext.lowercaseString];
+        NSString *guestPath = [guestDir stringByAppendingPathComponent:fileName];
+        NSString *hostPath = [hostDir stringByAppendingPathComponent:fileName];
 
         // Remove existing file if present (writeDataForAssetResource fails if file exists)
         [fm removeItemAtPath:hostPath error:nil];
@@ -738,8 +749,9 @@ static int cmd_export(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL 
         return NOFF_EXIT_ERROR;
     }
 
-    NSString *guestPath = [NSString stringWithFormat:@"%@/%@.jpg", guestDir, safeId];
-    NSString *hostPath = noff_resolve_host_path(guestPath);
+    NSString *fileName = [NSString stringWithFormat:@"%@.jpg", safeId];
+    NSString *guestPath = [guestDir stringByAppendingPathComponent:fileName];
+    NSString *hostPath = [hostDir stringByAppendingPathComponent:fileName];
 
     NSError *writeErr = nil;
     if (![jpegData writeToFile:hostPath options:NSDataWritingAtomic error:&writeErr]) {
@@ -877,7 +889,12 @@ static int cmd_import(int argc, char **argv, int stdout_fd, int stderr_fd,
         return NOFF_EXIT_INVALID_ARGS;
     }
 
-    NSString *hostPath = resolve_input_file(inputPath);
+    // Migration adapter input: the visible argument remains the guest logical
+    // path for output/errors, while this hidden value is the explicitly
+    // resolved host-backed input path. Legacy transport falls back to the
+    // original resolver.
+    NSString *hostPath = noff_find_arg(argc, argv, "--minis-host-input-path");
+    if (!hostPath) hostPath = resolve_input_file(inputPath);
     if (!hostPath) {
         NSDictionary *err = noff_json_error(TOOL_NAME, action,
                                              NOFF_ERR_NO_DATA,
@@ -1048,6 +1065,8 @@ static int cmd_add_to_album(int argc, char **argv, int stdout_fd, int stderr_fd,
     NSString *albumNameArg = noff_find_arg(argc, argv, "--album-name");
     NSString *assetsStr = noff_find_arg(argc, argv, "--assets");
     NSString *pathsStr = noff_find_arg(argc, argv, "--paths");
+    NSString *hostPathsOverride = noff_find_arg(argc, argv, "--minis-host-paths");
+    NSArray<NSString *> *hostPathOverrides = hostPathsOverride ? [hostPathsOverride componentsSeparatedByString:@","] : @[];
 
     if (!albumArg && !albumNameArg) {
         noff_emit_help(stderr_fd, HELP_TEXT);
@@ -1101,11 +1120,14 @@ static int cmd_add_to_album(int argc, char **argv, int stdout_fd, int stderr_fd,
     // Each entry: @{ @"input": <original string>, @"host": <resolved host path>, @"video": @(BOOL) }
     NSMutableArray<NSDictionary *> *fileEntries = [NSMutableArray array];
     if (pathsStr) {
+        NSInteger overrideIndex = 0;
         for (NSString *raw in [pathsStr componentsSeparatedByString:@","]) {
             NSString *p = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
             if (p.length == 0) continue;
 
-            NSString *host = resolve_input_file(p);
+            NSString *host = overrideIndex < hostPathOverrides.count ? hostPathOverrides[overrideIndex] : nil;
+            overrideIndex += 1;
+            if (!host) host = resolve_input_file(p);
             if (!host) {
                 NSDictionary *err = noff_json_error(TOOL_NAME, @"add-to-album",
                                                      NOFF_ERR_NO_DATA,
@@ -1335,7 +1357,7 @@ static int cmd_delete(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL 
 
 #pragma mark - Handler & Registration
 
-static int photos_handler(int argc, char **argv,
+int photos_handler(int argc, char **argv,
                            int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

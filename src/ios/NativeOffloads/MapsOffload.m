@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "MapsOffload.h"
 #import <MapKit/MapKit.h>
 #import <CoreLocation/CoreLocation.h>
 #import <UIKit/UIKit.h>
@@ -412,7 +413,7 @@ static int cmd_eta(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL com
 
 // ── Main handler ──
 
-static int maps_handler(int argc, char **argv,
+int maps_handler(int argc, char **argv,
                          int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

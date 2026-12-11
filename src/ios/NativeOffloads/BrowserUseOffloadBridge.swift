@@ -8,6 +8,13 @@
 //  the ObjC handler to consume via a completion block.
 //
 
+/**
+ * [INPUT]: depends on BrowserTabPool, BrowserUseManager, per-session artifact directories, Foundation concurrency, and ISHExecutionCoordinator only for the legacy entry point
+ * [OUTPUT]: provides browser action execution, per-session tab pooling, artifact persistence, invocation-token cancellation, and an explicit-session migration entry point
+ * [POS]: the Swift business-logic bridge for the browser-use critical offload; migrated invocations fail closed without caller identity
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 import Foundation
 
 @objc public class BrowserUseOffloadBridge: NSObject {
@@ -39,6 +46,7 @@ import Foundation
         let sid: String
         let tabId: Int?
         var task: Task<Void, Never>?
+        var cancelled = false
     }
     private static let inFlightLock = NSLock()
     nonisolated(unsafe) private static var inFlight: [UInt64: InFlight] = [:]
@@ -78,16 +86,22 @@ import Foundation
     /// per-invocation token scopes the cancel to the one call that timed out.
     @objc public static func cancelAndReclaim(invocation: UInt64) {
         inFlightLock.lock()
-        let hit = inFlight.removeValue(forKey: invocation)
-        inFlightLock.unlock()
-
-        guard let hit else {
+        guard var hit = inFlight[invocation] else {
+            inFlightLock.unlock()
             // Completion raced the timeout: nothing left holding the tab.
             logger.info("[BridgeTiming] cancelAndReclaim invocation=\(invocation): nothing in flight")
             return
         }
+        hit.cancelled = true
+        inFlight[invocation] = hit
+        let task = hit.task
+        if task != nil {
+            inFlight.removeValue(forKey: invocation)
+        }
+        inFlightLock.unlock()
+
         logger.warning("[BridgeTiming] cancelAndReclaim invocation=\(invocation) sid=\(hit.sid.prefix(8)) tab=\(hit.tabId.map(String.init) ?? "nil"): cancelling the abandoned execution — tab will be rebuilt and its slot released")
-        hit.task?.cancel()
+        task?.cancel()
     }
 
     /// Resolve the tab pool for the given session id.
@@ -184,6 +198,58 @@ import Foundation
         fsContext: UInt64,
         completion: @escaping (NSDictionary) -> Void
     ) -> UInt64 {
+        // Resolve the owning session synchronously, BEFORE hopping to
+        // MainActor. Awaiting the coordinator actor here used to deadlock
+        // under shell pressure: the guest task thread sits on
+        // `dispatch_semaphore_wait`, and this task's MainActor hop has to beat
+        // every `dispatch_async(main_queue, ^{ ctx.lineCallback(line) })`
+        // coming out of ISHShellExecutor. The fs_context lookup is a locked
+        // dictionary read, so it keeps that property.
+        let caller = ISHExecutionCoordinator.callerSessionId(fsContext: fsContext)
+        return execute(
+            withJson: json,
+            withBase64: withBase64,
+            explicitCallerSessionId: caller.sid,
+            identitySource: caller.source,
+            completion: completion
+        )
+    }
+
+    /// Explicit-session entry point for the Swipterm migration path. A nil
+    /// session is a deliberate caller-supplied value here, not something this
+    /// bridge infers from process-wide or thread-local execution state.
+    @discardableResult
+    @objc(executeWithJson:withBase64:callerSessionId:completion:)
+    public static func executeExplicitSession(
+        withJson json: String,
+        withBase64: Bool,
+        callerSessionId: String?,
+        completion: @escaping (NSDictionary) -> Void
+    ) -> UInt64 {
+        guard let callerSessionId, !callerSessionId.isEmpty else {
+            completion([
+                "text": "Error: minis-browser-use requires an explicit caller session id; refusing unscoped browser state.",
+                "success": false,
+            ] as NSDictionary)
+            return 0
+        }
+        return execute(
+            withJson: json,
+            withBase64: withBase64,
+            explicitCallerSessionId: callerSessionId,
+            identitySource: "explicit",
+            completion: completion
+        )
+    }
+
+    @discardableResult
+    private static func execute(
+        withJson json: String,
+        withBase64: Bool,
+        explicitCallerSessionId: String?,
+        identitySource: String,
+        completion: @escaping (NSDictionary) -> Void
+    ) -> UInt64 {
         let bridgeStart = CFAbsoluteTimeGetCurrent()
 
         // [T-tools-master-switch] minis-browser-use is the browser_use tool
@@ -204,16 +270,8 @@ import Foundation
             return 0
         }
 
-        // Resolve the owning session synchronously, BEFORE hopping to
-        // MainActor. Awaiting the coordinator actor here used to deadlock
-        // under shell pressure: the guest task thread sits on
-        // `dispatch_semaphore_wait`, and this task's MainActor hop has to beat
-        // every `dispatch_async(main_queue, ^{ ctx.lineCallback(line) })`
-        // coming out of ISHShellExecutor. The fs_context lookup is a locked
-        // dictionary read, so it keeps that property.
-        let caller = ISHExecutionCoordinator.callerSessionId(fsContext: fsContext)
-        let sid = caller.sid ?? Self.unmountedSentinel
-        logger.info("[BridgeTiming] enter action=\(input.action.rawValue) tab_id=\(input.tabId.map(String.init) ?? "nil") url=\(input.url?.prefix(80) ?? "nil") sid=\(sid.prefix(8)) via=\(caller.source)")
+        let sid = explicitCallerSessionId?.isEmpty == false ? explicitCallerSessionId! : Self.unmountedSentinel
+        logger.info("[BridgeTiming] enter action=\(input.action.rawValue) tab_id=\(input.tabId.map(String.init) ?? "nil") url=\(input.url?.prefix(80) ?? "nil") sid=\(sid.prefix(8)) via=\(identitySource)")
 
         inFlightLock.lock()
         let invocation = nextInvocation
@@ -223,6 +281,7 @@ import Foundation
 
         let task = Task { @MainActor in
             defer { endInvocation(invocation) }
+            guard !Task.isCancelled else { return }
             guard let pool = await Self.pool(for: sid) else {
                 let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - bridgeStart) * 1000)
                 logger.info("[BridgeTiming] pool_not_found elapsed=\(elapsedMs)ms sid=\(sid.prefix(8))")
@@ -236,6 +295,7 @@ import Foundation
             let poolResolvedMs = Int((CFAbsoluteTimeGetCurrent() - bridgeStart) * 1000)
             logger.info("[BridgeTiming] pool_resolved elapsed=\(poolResolvedMs)ms sid=\(sid.prefix(8))")
 
+            guard !Task.isCancelled else { return }
             do {
                 // CLI is a serial human/script driver — run in single-tab mode
                 // so navigate → execute_js / get_page_info / get_text etc. all
@@ -244,6 +304,7 @@ import Foundation
                 // normally. Agent tool path keeps the default (fan-out).
                 // [T-browser-executejs-stale-context-ios]
                 let result = try await pool.execute(action: input, singleTab: true)
+                guard !Task.isCancelled else { return }
                 let poolDoneMs = Int((CFAbsoluteTimeGetCurrent() - bridgeStart) * 1000)
                 logger.info("[BridgeTiming] pool_execute_done elapsed=\(poolDoneMs)ms action=\(input.action.rawValue)")
 
@@ -261,8 +322,12 @@ import Foundation
             }
         }
         inFlightLock.lock()
-        inFlight[invocation]?.task = task
+        let cancelAfterUnlock = inFlight[invocation]?.cancelled == true
+        if inFlight[invocation] != nil {
+            inFlight[invocation]?.task = task
+        }
         inFlightLock.unlock()
+        if cancelAfterUnlock { task.cancel() }
         return invocation
     }
 

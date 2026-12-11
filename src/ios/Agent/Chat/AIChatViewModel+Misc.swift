@@ -3,6 +3,151 @@ import UIKit
 
 private let logger = AppLogger(category: "AIChatVM")
 
+// MARK: - Stage 1 execution integration seam
+
+/// Backend-neutral interactive terminal handle supplied by the execution
+/// integration layer. Closures are used here so this caller never imports or
+/// names SwiptermKit types.
+struct Stage1ExecutionTerminalIO: Sendable {
+    var output: AsyncStream<Data>
+    var write: @Sendable (Data) async -> Void
+    var resize: @Sendable (Int, Int) -> Void
+    var close: @Sendable () -> Void
+}
+
+/// Runtime surface that worker 17 must provide once for the whole app.
+/// `backend` is the validated worker-12 facade. `ensureRuntime` owns root-image
+/// installation/boot plus host-command registration. The terminal methods are
+/// the terminal-only seam missing from worker 12's public facade. The scoped
+/// form takes an explicit ExecutionContext and must spawn through
+/// `minis-session-exec`; the system form is the deliberately unscoped terminal.
+protocol Stage1ExecutionRuntimeDriver: Sendable {
+    var backend: any MinisExecutionBackend { get }
+    func ensureRuntime() async throws
+    func openTerminal(
+        context: ExecutionContext,
+        columns: Int,
+        rows: Int
+    ) async throws -> Stage1ExecutionTerminalIO
+    func openSystemTerminal(
+        workingDirectory: String,
+        environment: [String: String],
+        columns: Int,
+        rows: Int
+    ) async throws -> Stage1ExecutionTerminalIO
+}
+
+/// User-visible shell environment compatibility shared by programmatic and
+/// interactive execution. Emulator-workaround variables (`GODEBUG`,
+/// `GOMAXPROCS`, `PYTHONMALLOC`, `OPENSSL_armcap`) are deliberately omitted:
+/// Swipterm runs real Linux rather than iSH's emulator. User entries override
+/// these defaults, just as the legacy envp builder appended custom entries last.
+enum Stage1ExecutionEnvironment {
+    static func posixTimeZone(now: TimeZone = .current) -> String {
+        let seconds = now.secondsFromGMT()
+        let hours = seconds / 3600
+        let minutes = abs(seconds % 3600) / 60
+        let invertedHours = -hours
+        let sign = invertedHours < 0 ? "-" : "+"
+        let magnitude = abs(invertedHours)
+        if minutes != 0 {
+            return String(format: "LCL%@%d:%02d", sign, magnitude, minutes)
+        }
+        return String(format: "LCL%@%d", sign, magnitude)
+    }
+
+    static func mergingCustom(_ custom: [String: String]) -> [String: String] {
+        var environment: [String: String] = [
+            "TERM": "xterm-256color",
+            "HOME": "/root",
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/bin",
+            "LANG": "C.UTF-8",
+            "CHARSET": "UTF-8",
+            "ENV": "/etc/profile",
+            "BROWSER": "/usr/local/bin/minis-open",
+            "TZ": posixTimeZone(),
+            "NO_COLOR": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        ]
+        for (name, value) in custom {
+            environment[name] = value
+        }
+        return environment
+    }
+}
+
+enum Stage1ExecutionRuntimeError: Error, LocalizedError {
+    case driverUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .driverUnavailable:
+            return "The Linux execution runtime integration is not installed."
+        }
+    }
+}
+
+/// Coalesces concurrent boot requests without turning a successful boot into a
+/// permanent cache entry. Clearing the task after completion lets a later
+/// runtime shutdown/reset boot again through the driver.
+private actor Stage1ExecutionBootGate {
+    private var inFlight: Task<Void, Error>?
+
+    func ensureRuntime(using driver: any Stage1ExecutionRuntimeDriver) async throws {
+        if let inFlight {
+            return try await inFlight.value
+        }
+        let task = Task { try await driver.ensureRuntime() }
+        inFlight = task
+        do {
+            try await task.value
+            inFlight = nil
+        } catch {
+            inFlight = nil
+            throw error
+        }
+    }
+}
+
+/// Small caller-side locator needed only until worker 17 lands the concrete
+/// execution integration. It keeps every stage-1 caller on the same backend
+/// instance, which is required for owner-aware cancellation bookkeeping.
+enum Stage1ExecutionRuntimeLocator {
+    static let stopAbandonGrace: TimeInterval = 3
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var driverStorage: (any Stage1ExecutionRuntimeDriver)?
+    private static let bootGate = Stage1ExecutionBootGate()
+
+    static func install(_ driver: any Stage1ExecutionRuntimeDriver) {
+        lock.lock()
+        driverStorage = driver
+        lock.unlock()
+    }
+
+    static func driver() throws -> any Stage1ExecutionRuntimeDriver {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let driver = driverStorage else { throw Stage1ExecutionRuntimeError.driverUnavailable }
+        return driver
+    }
+
+    static func backend() throws -> any MinisExecutionBackend {
+        try driver().backend
+    }
+
+    static func backendIfInstalled() -> (any MinisExecutionBackend)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return driverStorage?.backend
+    }
+
+    static func ensureRuntime() async throws {
+        let driver = try driver()
+        try await bootGate.ensureRuntime(using: driver)
+    }
+}
+
 // MARK: - Kernel Boot + Prompt Queue + Minis paths + Dynamic Max Tokens
 
 extension AIChatViewModel {
@@ -16,34 +161,19 @@ extension AIChatViewModel {
         Task {
             let bootStart = CFAbsoluteTimeGetCurrent()
             do {
-                if !ISHKernel.shared.isBooted {
-                    let installStart = CFAbsoluteTimeGetCurrent()
-                    try RootfsManager.shared.installIfNeeded()
-                    let installElapsed = (CFAbsoluteTimeGetCurrent() - installStart) * 1000
-                    logger.info("[KernelBoot] installIfNeeded: \(String(format: "%.1f", installElapsed))ms")
-
-                    let kernelStart = CFAbsoluteTimeGetCurrent()
-                    let rootPath = RootfsManager.shared.rootfsPath.path
-                    let err = ISHKernel.shared.boot(withRootPath: rootPath)
-                    let kernelElapsed = (CFAbsoluteTimeGetCurrent() - kernelStart) * 1000
-                    logger.info("[KernelBoot] kernel boot call: \(String(format: "%.1f", kernelElapsed))ms")
-                    if err < 0 {
-                        kernelStatus = .failed("Kernel boot failed: \(err)")
-                        return
-                    }
-                    // Wire fakefs change events into the iCloud Sync v2
-                    // SessionFile dirty pipeline. Must be done after boot
-                    // (the C-side dispatch source is created by this call)
-                    // and before any bind mount, so the first realfs op
-                    // already has a consumer registered.
-                    installSessionFileChangeTracker(kernel: ISHKernel.shared)
-
-                    // Install per-session path-translate hook. Must run
-                    // before any session task is spawned so the first
-                    // /var/minis/* access already routes correctly.
-                    MinisFsRouter.shared.installHook()
+                try await Stage1ExecutionRuntimeLocator.ensureRuntime()
+                // Re-apply the security-scope snapshot after boot as well as at
+                // activation time, so mounts added before driver installation or
+                // runtime boot are reconciled once the runtime exists. Await it:
+                // the first shell command must not race external mount setup.
+                do {
+                    try await Self.applyMountedFolderSnapshot()
+                } catch {
+                    logger.error("[KernelBoot] external mount snapshot apply failed: \(error.localizedDescription)")
                 }
-                RootfsManager.shared.applyDefaultMountOverlay()
+                if let sid = fsSessionId ?? sessionId {
+                    try await Stage1ExecutionRuntimeLocator.backend().prepareSession(sid)
+                }
                 Task { @MainActor in MirrorSpeedTestViewModel.shared.autoDetectOnceIfNeeded() }
                 kernelStatus = .booted
                 let totalElapsed = (CFAbsoluteTimeGetCurrent() - bootStart) * 1000

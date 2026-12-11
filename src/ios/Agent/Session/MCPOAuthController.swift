@@ -27,6 +27,13 @@
 //       `Authorization: Bearer <token>` headers in servers.json, minus the sync.
 //
 
+/**
+ * [INPUT]: depends on the host-backed MinisConfig/mcp-servers directory, OAuth APIs, ASWebAuthenticationSession, and WKWebView cookie extraction
+ * [OUTPUT]: exports MCPOAuthController, MCPOAuthOutcome, MCPOAuthError, and OAuth bridge materialization helpers
+ * [POS]: writes and verifies the canonical host-backed MCP token bridge; no host-share symlink/kernel visibility probe remains
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 import Foundation
 import AuthenticationServices
 import CryptoKit
@@ -315,13 +322,11 @@ final class MCPOAuthController: NSObject, ObservableObject {
                 + " (\(error.localizedDescription))"
             )
         }
-        // [T-mcp-bridge-guest-verify] The read-back above uses the host URL it
-        // just wrote, so it cannot fail in the #380 state. Verify through the
-        // guest-visible path in the rootfs data tree as well.
-        let guestDir = RootfsManager.shared.dataPath
-            .appendingPathComponent(String(AIChatViewModel.minisMcpServersLinuxDir.dropFirst()), isDirectory: true)
-        if let problem = guestBridgeProblem(guestDir: guestDir, server: server, accessToken: tokens.accessToken) {
-            log.error("[Bridge] guest cannot see the bridge for '\(server)': \(problem)")
+        // Verify canonical host-share containment and readability. The guest
+        // visibility guarantee is now the execution facade's bind-mount contract
+        // for this exact directory, not a fakefs symlink in rootfs data/.
+        if let problem = Self.hostBridgeProblem(bridge: url, accessToken: tokens.accessToken) {
+            log.error("[Bridge] canonical host-share verification failed for '\(server)': \(problem)")
             throw OAuthError.exchangeFailed(
                 AppLocalized("The saved authorization could not be verified.") + " (\(problem))"
             )
@@ -329,37 +334,26 @@ final class MCPOAuthController: NSObject, ObservableObject {
         log.info("[Bridge] materialized + verified for '\(server)' (expiresAt=\(Int(tokens.expiresAt)))")
     }
 
-    /// [T-mcp-bridge-guest-verify] Why the guest cannot read the bridge file at
-    /// `guestDir` (the host location of `/var/minis/mcp-servers`), or nil when
-    /// it can. lstat, not stat: a guest-made real directory at that path is
-    /// exactly the #380 shadow, and following links would hide the difference.
-    /// A missing path is accepted: the rootfs has not been mounted yet, and the
-    /// next mount links it to the persistent dir that already holds the file.
-    private static func guestBridgeProblem(guestDir: URL, server: String, accessToken: String) -> String? {
-        var st = stat()
-        guard lstat(guestDir.path, &st) == 0 else {
-            if errno == ENOENT { return nil }
-            return "lstat \(guestDir.path) failed: errno=\(errno)"
+    /// Verifies that the bridge file is inside the canonical host-backed
+    /// mcp-servers share and that its access token can be read back. This
+    /// intentionally cannot prove the future guest bind mount by itself; it
+    /// proves the host half of that contract without consulting fakefs or
+    /// kernel boot state.
+    private static func hostBridgeProblem(bridge: URL, accessToken: String) -> String? {
+        let canonicalRoot = AIChatViewModel.minisMcpServersPersistentDir.resolvingSymlinksInPath().standardized
+        let candidate = bridge.resolvingSymlinksInPath().standardized
+        let rootPath = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+        guard candidate.path == canonicalRoot.path || candidate.path.hasPrefix(rootPath) else {
+            return "bridge escaped canonical mcp-servers share: \(candidate.path)"
         }
-        guard (st.st_mode & S_IFMT) == S_IFLNK else {
-            // Before the kernel boots, a real directory here (e.g. the legacy
-            // pre-mount layout) is migrated and replaced by the link on the
-            // next performMount, so the guest will still see the file.
-            if !ISHKernel.shared.isBooted { return nil }
-            return "\(guestDir.path) is not a link to the config dir (mode=0o\(String(st.st_mode & S_IFMT, radix: 8))); a guest-created directory is shadowing it"
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue else {
+            return "bridge file is missing at canonical share"
         }
-        let resolved = guestDir.resolvingSymlinksInPath().standardized.path
-        let expected = AIChatViewModel.minisMcpServersPersistentDir.resolvingSymlinksInPath().standardized.path
-        guard resolved == expected else {
-            return "\(guestDir.path) links to \(resolved), expected \(expected)"
-        }
-        let guestFile = guestDir
-            .appendingPathComponent("oauth", isDirectory: true)
-            .appendingPathComponent("\(server).json")
-        guard let data = try? Data(contentsOf: guestFile),
+        guard let data = try? Data(contentsOf: candidate),
               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (parsed["access_token"] as? String) == accessToken else {
-            return "the token is not readable through \(guestFile.path)"
+            return "token is not readable through \(candidate.path)"
         }
         return nil
     }

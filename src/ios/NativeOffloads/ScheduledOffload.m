@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on NativeOffloadUtils and ScheduledOffloadBridge
+ * [OUTPUT]: provides minis-scheduled command behavior, explicit caller session propagation, legacy handler, and registration entry point
+ * [POS]: Objective-C transport implementation of the scheduled-job offload within NativeOffloads
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 //
 //  ScheduledOffload.m
 //  MinisApp
@@ -128,9 +134,17 @@ static int cmd_create(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL 
     put(args, @"tool",            arg(argc, argv, "--tool"));
     put(args, @"tool_args",       arg(argc, argv, "--tool-args"));
     args[@"disabled"] = @(noff_has_flag(argc, argv, "--disabled"));
-    // [T-offload-caller-session] The chat that ran this command, read on this
-    // guest thread (its task group's fs_context) — see BrowserUseOffload.m.
-    args[@"caller_fs_context"] = @(noff_current_fs_context());
+    // [T-offload-caller-session] Swipterm migration passes the caller as
+    // explicit hidden argv values. Legacy iSH transport still reads the guest
+    // thread's fs_context; the two paths never mix.
+    NSString *contextSession = arg(argc, argv, "--minis-context-session-id");
+    NSString *contextSource = arg(argc, argv, "--minis-context-session-source");
+    if (contextSource) {
+        put(args, @"caller_session_id", contextSession);
+        put(args, @"caller_session_source", contextSource);
+    } else {
+        args[@"caller_fs_context"] = @(noff_current_fs_context());
+    }
 
     NSDictionary *data = [ScheduledOffloadBridge createWithArgs:args];
     if ([data[@"ok"] isKindOfClass:[NSNumber class]] && ![data[@"ok"] boolValue]) {
@@ -171,7 +185,7 @@ static int cmd_with_id(NSString *action, int argc, char **argv, int stdout_fd, i
     return NOFF_EXIT_SUCCESS;
 }
 
-static int scheduled_handler(int argc, char **argv, int stdin_fd, int stdout_fd, int stderr_fd) {
+int scheduled_handler(int argc, char **argv, int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);
         return NOFF_EXIT_SUCCESS;

@@ -10,6 +10,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "AlarmOffload.h"
 #import <UIKit/UIKit.h>
 #import "NativeOffloadUtils.h"
 #include "kernel/native_offload.h"
@@ -496,7 +497,7 @@ static int cmd_cancel_alarmkit(int argc, char **argv, int stdout_fd,
 
 // ── Main handler ──
 
-static int alarm_handler(int argc, char **argv,
+int alarm_handler(int argc, char **argv,
                           int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

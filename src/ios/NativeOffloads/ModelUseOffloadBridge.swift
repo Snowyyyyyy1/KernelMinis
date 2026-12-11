@@ -6,6 +6,13 @@
 //  and invokes LLM models using configured providers.
 //
 
+/**
+ * [INPUT]: depends on configured model providers, AIChatViewModel per-session directories, MinisURLPathDecoding, Foundation file/pipe I/O, and UIKit image types
+ * [OUTPUT]: provides provider listing/search/run execution, explicit-session artifact placement, streaming output writes, image/audio input conversion, media persistence, and exact run cancellation
+ * [POS]: the Swift business-logic bridge for the model-use critical offload; it never infers migrated caller identity from fs_context
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 import Foundation
 import os.log
 import UIKit
@@ -237,8 +244,33 @@ private let logger = AppLogger(category: "ModelUseOffload")
         }
     }
 
+    private struct InFlightRun {
+        var task: Task<Void, Never>?
+        var cancelled = false
+    }
+    private static let inFlightRunsLock = NSLock()
+    nonisolated(unsafe) private static var inFlightRuns: [UInt64: InFlightRun] = [:]
+    nonisolated(unsafe) private static var nextRunInvocation: UInt64 = 1
+
+    private static func endRunInvocation(_ invocation: UInt64) {
+        inFlightRunsLock.lock()
+        inFlightRuns.removeValue(forKey: invocation)
+        inFlightRunsLock.unlock()
+    }
+
+    @objc public static func cancelRun(invocation: UInt64) {
+        inFlightRunsLock.lock()
+        let task = inFlightRuns[invocation]?.task
+        if inFlightRuns[invocation] != nil {
+            inFlightRuns[invocation]?.cancelled = true
+        }
+        inFlightRunsLock.unlock()
+        task?.cancel()
+    }
+
     // MARK: - Run Model
 
+    @discardableResult
     @objc public static func runModel(idOrName modelIdOrName: String,
                                        providerFilter: String?,
                                        inputJSON: String,
@@ -248,7 +280,10 @@ private let logger = AppLogger(category: "ModelUseOffload")
                                        outputHostPath: String?,
                                        streamFd: Int32,
                                        fsContext: UInt64,
-                                       completion: @escaping ([String: Any]?, String?) -> Void) {
+                                       completion: @escaping ([String: Any]?, String?) -> Void) -> UInt64 {
+        // Legacy iSH compatibility path. Migrated Swipterm invocations must
+        // use the explicit-session overload below instead of inferring identity
+        // from this thread-local token.
         // [T-offload-caller-session] The chat whose shell ran this command,
         // from the calling task's fs_context (read by the ObjC handler on its
         // guest thread). Used for the provider's session header and for where
@@ -259,7 +294,79 @@ private let logger = AppLogger(category: "ModelUseOffload")
         // cause as the browser crosstalk fix (T-browser-pool-caller-session).
         let caller = ISHExecutionCoordinator.callerSessionId(fsContext: fsContext)
         logger.info("[ModelUse] run caller=\(caller.sid?.prefix(8) ?? "nil") via=\(caller.source)")
-        Task {
+        return startRun(
+            modelIdOrName: modelIdOrName,
+            providerFilter: providerFilter,
+            inputJSON: inputJSON,
+            systemPrompt: systemPrompt,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            outputHostPath: outputHostPath,
+            outputGuestPath: nil,
+            streamFd: streamFd,
+            callerSid: caller.sid,
+            usesExplicitFilesystem: false,
+            completion: completion
+        )
+    }
+
+    /// Explicit-session entry point for the Swipterm migration path. A nil
+    /// session is deliberately sessionless; it is never recovered from
+    /// fs_context or process-wide mounted-session state.
+    @discardableResult
+    @objc(runModelWithIdOrName:providerFilter:inputJSON:systemPrompt:maxTokens:temperature:outputHostPath:outputGuestPath:streamFd:callerSessionId:completion:)
+    public static func runModelExplicitSession(idOrName modelIdOrName: String,
+                                                providerFilter: String?,
+                                                inputJSON: String,
+                                                systemPrompt: String?,
+                                                maxTokens: Int,
+                                                temperature: Double,
+                                                outputHostPath: String?,
+                                                outputGuestPath: String?,
+                                                streamFd: Int32,
+                                                callerSessionId: String?,
+                                                completion: @escaping ([String: Any]?, String?) -> Void) -> UInt64 {
+        guard let callerSessionId, !callerSessionId.isEmpty else {
+            completion(nil, "minis-model-use run requires an explicit caller session id; refusing unscoped model artifacts")
+            return 0
+        }
+        logger.info("[ModelUse] run caller=\(callerSessionId.prefix(8)) via=explicit")
+        return startRun(
+            modelIdOrName: modelIdOrName,
+            providerFilter: providerFilter,
+            inputJSON: inputJSON,
+            systemPrompt: systemPrompt,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            outputHostPath: outputHostPath,
+            outputGuestPath: outputGuestPath,
+            streamFd: streamFd,
+            callerSid: callerSessionId,
+            usesExplicitFilesystem: true,
+            completion: completion
+        )
+    }
+
+    private static func startRun(modelIdOrName: String,
+                                 providerFilter: String?,
+                                 inputJSON: String,
+                                 systemPrompt: String?,
+                                 maxTokens: Int,
+                                 temperature: Double,
+                                 outputHostPath: String?,
+                                 outputGuestPath: String?,
+                                 streamFd: Int32,
+                                 callerSid: String?,
+                                 usesExplicitFilesystem: Bool,
+                                 completion: @escaping ([String: Any]?, String?) -> Void) -> UInt64 {
+        inFlightRunsLock.lock()
+        let invocation = nextRunInvocation
+        nextRunInvocation &+= 1
+        inFlightRuns[invocation] = InFlightRun(task: nil)
+        inFlightRunsLock.unlock()
+
+        let task = Task {
+            defer { endRunInvocation(invocation) }
             do {
                 let result = try await performRun(
                     modelIdOrName: modelIdOrName,
@@ -269,8 +376,10 @@ private let logger = AppLogger(category: "ModelUseOffload")
                     maxTokens: maxTokens,
                     temperature: temperature,
                     outputHostPath: outputHostPath,
+                    outputGuestPath: outputGuestPath,
                     streamFd: streamFd,
-                    callerSid: caller.sid
+                    callerSid: callerSid,
+                    usesExplicitFilesystem: usesExplicitFilesystem
                 )
                 completion(result, nil)
             } catch {
@@ -281,6 +390,14 @@ private let logger = AppLogger(category: "ModelUseOffload")
                 completion(nil, combined)
             }
         }
+        inFlightRunsLock.lock()
+        let cancelAfterUnlock = inFlightRuns[invocation]?.cancelled == true
+        if inFlightRuns[invocation] != nil {
+            inFlightRuns[invocation]?.task = task
+        }
+        inFlightRunsLock.unlock()
+        if cancelAfterUnlock { task.cancel() }
+        return invocation
     }
 
     /// If the target model is an image_output model, return a one-paragraph hint
@@ -345,6 +462,49 @@ private let logger = AppLogger(category: "ModelUseOffload")
         }
     }
 
+    private static func writeAll(fd: Int32, data: Data) -> Bool {
+        return data.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return true }
+            var offset = 0
+            while offset < buffer.count {
+                let written = write(fd, base.advanced(by: offset), buffer.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    private static func reportedOutputFile(hostPath: String, guestPath: String?) -> String {
+        if let guestPath, !guestPath.isEmpty { return guestPath }
+        return toLinuxPath(hostPath)
+    }
+
+    /// Media written beside --output belongs beside the caller-visible guest
+    /// output path too, even when that directory is an external mount unknown
+    /// to the legacy fakefs/persistent-dir mapper.
+    private static func logicalMediaPath(forSavedFile filePath: String,
+                                         outputHostPath: String?,
+                                         outputGuestPath: String?,
+                                         callerSid: String) -> String {
+        if let outputHostPath, let outputGuestPath, !outputGuestPath.isEmpty {
+            if filePath == outputHostPath { return outputGuestPath }
+            let hostOutputDir = (outputHostPath as NSString).deletingLastPathComponent
+            let fileDir = (filePath as NSString).deletingLastPathComponent
+            if fileDir == hostOutputDir {
+                let guestDir = (outputGuestPath as NSString).deletingLastPathComponent
+                let name = (filePath as NSString).lastPathComponent
+                return guestDir == "/" ? "/\(name)" : "\(guestDir)/\(name)"
+            }
+        }
+        return guestLogicalPath(forSavedFile: filePath, callerSid: callerSid)
+    }
+
     // MARK: - Internal
 
     private static func performRun(modelIdOrName: String,
@@ -354,8 +514,11 @@ private let logger = AppLogger(category: "ModelUseOffload")
                                     maxTokens: Int,
                                     temperature: Double,
                                     outputHostPath: String?,
+                                    outputGuestPath: String?,
                                     streamFd: Int32,
-                                    callerSid: String?) async throws -> [String: Any] {
+                                    callerSid: String?,
+                                    usesExplicitFilesystem: Bool) async throws -> [String: Any] {
+        if Task.isCancelled { throw CancellationError() }
         // 1. Resolve model entry
         let entry = try await resolveModelEntry(modelIdOrName, providerFilter: providerFilter)
         // [T-opencode-session-header] A model_use call runs on behalf of the
@@ -383,11 +546,12 @@ private let logger = AppLogger(category: "ModelUseOffload")
             return try await Self.performRawPassthrough(
                 spec: ptSpec, entry: entry, openAI: openAI,
                 inputJSON: inputJSON, systemPrompt: systemPrompt,
-                maxTokens: maxTokens, outputHostPath: outputHostPath)
+                maxTokens: maxTokens, outputHostPath: outputHostPath, outputGuestPath: outputGuestPath,
+                usesExplicitFilesystem: usesExplicitFilesystem, callerSid: callerSid)
         }
 
         // 2. Parse OpenAI-format messages and optional generation config
-        let messages = try parseOpenAIMessages(inputJSON)
+        let messages = try parseOpenAIMessages(inputJSON, callerSid: callerSid, usesExplicitFilesystem: usesExplicitFilesystem)
         let generationConfig = Self.parseGenerationConfig(inputJSON)
 
         // [T-model-use-chat-passthrough GH#72] Standard mode: promote the
@@ -630,6 +794,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
                 return Self.attachCallFeedback(try Self.buildMediaResult(
                     response: response, entry: entry,
                     outputHostPath: outputHostPath, outputExt: outputExt0,
+                    outputGuestPath: outputGuestPath,
                     imageEndpointUsed: nil,
                     callerSid: callerSid
                 ), warnings: callWarnings, extras: appliedExtras)
@@ -686,6 +851,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
                 return Self.attachCallFeedback(try Self.buildMediaResult(
                     response: response, entry: entry,
                     outputHostPath: outputHostPath, outputExt: outputExt0,
+                    outputGuestPath: outputGuestPath,
                     imageEndpointUsed: .imagesGenerations,
                     callerSid: callerSid
                 ), warnings: callWarnings, extras: appliedExtras)
@@ -715,6 +881,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
                     return try Self.buildMediaResult(
                         response: response, entry: entry,
                         outputHostPath: outputHostPath, outputExt: outputExt0,
+                        outputGuestPath: outputGuestPath,
                         imageEndpointUsed: .imagesGenerations,
                         callerSid: callerSid
                     )
@@ -783,12 +950,12 @@ private let logger = AppLogger(category: "ModelUseOffload")
                         fullText += t
                         emittedOutput = true
                         let data = Data(t.utf8)
-                        data.withUnsafeBytes { buf in
-                            _ = write(streamFd, buf.baseAddress!, buf.count)
+                        if !Self.writeAll(fd: streamFd, data: data) {
+                            throw ModelUseError.invalidInput("stream output pipe closed while writing model output")
                         }
                     case .finished:
                         // Write newline at end of stream
-                        _ = write(streamFd, "\n", 1)
+                        _ = Self.writeAll(fd: streamFd, data: Data("\n".utf8))
                     default:
                         break
                     }
@@ -805,7 +972,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
                 "model_name": entry.model.displayName,
                 "output_text": fullText,
                 "streamed": true,
-                "output_file": outputHostPath.map { Self.toLinuxPath($0) } ?? NSNull(),
+                "output_file": outputHostPath.map { Self.reportedOutputFile(hostPath: $0, guestPath: outputGuestPath) } ?? NSNull(),
             ], warnings: callWarnings, extras: appliedExtras)
         } else {
             // [T-modeluse-transient-retry] Non-streaming: nothing has been
@@ -885,7 +1052,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
                 // [T-model-use-media-path-mismatch] Announce the path the file
                 // was ACTUALLY written to (attachments / workspace / --output
                 // dir), not a hardcoded attachments/ string.
-                let linuxPath = Self.guestLogicalPath(forSavedFile: filePath, callerSid: callerSid)
+                let linuxPath = Self.logicalMediaPath(forSavedFile: filePath, outputHostPath: outputHostPath, outputGuestPath: outputGuestPath, callerSid: callerSid)
                 mediaFiles.append([
                     "type": attachment.type.rawValue,
                     "mime_type": Self.mimeType(for: targetExt) ?? attachment.mimeType,
@@ -919,7 +1086,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
                 "output_text": response.text,
                 "stop_reason": response.stopReason ?? "end_turn",
                 "streamed": false,
-                "output_file": outputHostPath.map { Self.toLinuxPath($0) } ?? NSNull(),
+                "output_file": outputHostPath.map { Self.reportedOutputFile(hostPath: $0, guestPath: outputGuestPath) } ?? NSNull(),
             ]
             if !mediaFiles.isEmpty {
                 result["media_files"] = mediaFiles
@@ -1017,7 +1184,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
 
     // MARK: - OpenAI Message Parsing
 
-    private static func parseOpenAIMessages(_ json: String) throws -> [LLMMessage] {
+    private static func parseOpenAIMessages(_ json: String, callerSid: String? = nil, usesExplicitFilesystem: Bool = false) throws -> [LLMMessage] {
         guard let data = json.data(using: .utf8) else {
             throw ModelUseError.invalidInput("Failed to decode input as UTF-8")
         }
@@ -1083,7 +1250,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
                         // succeed with the image dropped and the model would
                         // hallucinate ("unknown color"). Surface the failure
                         // as a hard input error instead.
-                        let img = try Self.resolveImageURL(url)
+                        let img = try Self.resolveImageURL(url, callerSid: callerSid, usesExplicitFilesystem: usesExplicitFilesystem)
                         images.append(img)
                     } else if partType == "input_audio" {
                         // [GH#67] input_audio was previously skipped with no
@@ -1470,7 +1637,10 @@ private let logger = AppLogger(category: "ModelUseOffload")
         inputJSON: String,
         systemPrompt: String?,
         maxTokens: Int,
-        outputHostPath: String?
+        outputHostPath: String?,
+        outputGuestPath: String?,
+        usesExplicitFilesystem: Bool,
+        callerSid: String?
     ) async throws -> [String: Any] {
         // Baseline body for merge mode: the standard OpenAI-shape conversion
         // of the input (messages + system + max_tokens), so callers add ONLY
@@ -1486,7 +1656,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
             }
         } else {
             var baseline: [String: Any] = ["model": entry.model.id]
-            if let msgs = try? parseOpenAIMessages(inputJSON), !msgs.isEmpty {
+            if let msgs = try? parseOpenAIMessages(inputJSON, callerSid: callerSid, usesExplicitFilesystem: usesExplicitFilesystem), !msgs.isEmpty {
                 var arr: [[String: Any]] = []
                 if let sys = systemPrompt, !sys.isEmpty {
                     arr.append(["role": "system", "content": sys])
@@ -1524,7 +1694,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
             do {
                 try result.data.write(to: URL(fileURLWithPath: outputHostPath))
-                out["output_file"] = Self.toLinuxPath(outputHostPath)
+                out["output_file"] = Self.reportedOutputFile(hostPath: outputHostPath, guestPath: outputGuestPath)
             } catch {
                 // Don't fail the whole call over an unwritable --output (e.g.
                 // a session bucket that no longer exists after reinstall) —
@@ -1642,6 +1812,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
         entry: ModelEntry,
         outputHostPath: String?,
         outputExt: String,
+        outputGuestPath: String?,
         imageEndpointUsed: ImageEndpointMode? = nil,
         callerSid: String?
     ) throws -> [String: Any] {
@@ -1691,7 +1862,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
 
             try outputData.write(to: URL(fileURLWithPath: filePath))
             // [T-model-use-media-path-mismatch] see saveMediaAttachments.
-            let linuxPath2 = Self.guestLogicalPath(forSavedFile: filePath, callerSid: callerSid2)
+            let linuxPath2 = Self.logicalMediaPath(forSavedFile: filePath, outputHostPath: outputHostPath, outputGuestPath: outputGuestPath, callerSid: callerSid2)
             mediaFiles.append([
                 "type": attachment.type.rawValue,
                 "mime_type": Self.mimeType(for: targetExt) ?? attachment.mimeType,
@@ -1718,7 +1889,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
             "output_text": response.text,
             "stop_reason": response.stopReason ?? "end_turn",
             "streamed": false,
-            "output_file": outputHostPath.map { Self.toLinuxPath($0) } ?? NSNull(),
+            "output_file": outputHostPath.map { Self.reportedOutputFile(hostPath: $0, guestPath: outputGuestPath) } ?? NSNull(),
         ]
         if !mediaFiles.isEmpty {
             result["media_files"] = mediaFiles
@@ -1733,6 +1904,39 @@ private let logger = AppLogger(category: "ModelUseOffload")
             result["image_endpoint"] = imageEndpointUsed.rawValue
         }
         return result
+    }
+
+    /// Resolve minis URLs for this command without the generic resolver's
+    /// all-sessions scan. Model invocations are concurrent, so a file from
+    /// another chat must never satisfy a caller's reference merely because the
+    /// basename happens to exist there.
+    private static func resolveScopedMinisURL(_ url: URL, callerSid: String?) -> URL? {
+        guard url.scheme == "minis", let host = url.host else { return nil }
+        let subPaths = MinisURLPathDecoding.subPathCandidates(for: url).filter { subPath in
+            !subPath.split(separator: "/").contains("..")
+        }
+        let fm = FileManager.default
+        if let sid = callerSid, !sid.isEmpty {
+            for subPath in subPaths {
+                let candidate = AIChatViewModel.minisPersistentBase
+                    .appendingPathComponent(sid, isDirectory: true)
+                    .appendingPathComponent(host, isDirectory: true)
+                    .appendingPathComponent(subPath)
+                if fm.fileExists(atPath: candidate.path) { return candidate }
+            }
+        }
+        let globalDirs: [(String, URL)] = [
+            ("skills", AIChatViewModel.minisSkillsPersistentDir),
+            ("memory", AIChatViewModel.minisMemoryPersistentDir),
+            ("shared", AIChatViewModel.minisSharedPersistentDir),
+        ]
+        for (scope, dir) in globalDirs where host == scope {
+            for subPath in subPaths {
+                let candidate = dir.appendingPathComponent(subPath)
+                if fm.fileExists(atPath: candidate.path) { return candidate }
+            }
+        }
+        return nil
     }
 
     // MARK: - Image URL Resolution
@@ -1753,15 +1957,16 @@ private let logger = AppLogger(category: "ModelUseOffload")
     ///     agent's chat context.
     ///   - `/var/minis/<scope>/<path>` — bare Linux paths under
     ///     `/var/minis/`, mapped to the same scopes as `minis://`.
-    ///   - `/<absolute/host/path>` (other) — fall back to direct iSH
-    ///     rootfs lookup.
+    ///   - `/<absolute/path>` outside `/var/minis` — legacy callers fall back
+    ///     to direct iSH rootfs lookup; explicit migrated invocations fail
+    ///     closed because opaque guest-image paths are not host-openable.
     ///
     /// Not supported (raises invalidInput so the agent learns):
     ///   - `http(s)://...` — would need a network fetch and risks
     ///     egressing user content; require the caller to download
     ///     explicitly with shell_execute + curl first.
     ///   - Anything else (unknown scheme, relative path).
-    private static func resolveImageURL(_ url: String) throws -> LLMMessage.ImageAttachment {
+    private static func resolveImageURL(_ url: String, callerSid: String?, usesExplicitFilesystem: Bool) throws -> LLMMessage.ImageAttachment {
         // data: URL — inline base64.
         if url.hasPrefix("data:") {
             let rest = url.dropFirst(5)
@@ -1782,7 +1987,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
         // knowing host paths.
         if url.hasPrefix("minis://") {
             guard let parsed = URL(string: url),
-                  let resolved = AIChatViewModel.resolveMinisURL(parsed) else {
+                  let resolved = Self.resolveScopedMinisURL(parsed, callerSid: callerSid) else {
                 throw ModelUseError.invalidInput("Could not resolve minis:// URL '\(url)' — file not found in any session scope. Try /var/minis/<scope>/<path> or file:///<host-path>.")
             }
             guard let data = FileManager.default.contents(atPath: resolved.path) else {
@@ -1807,7 +2012,7 @@ private let logger = AppLogger(category: "ModelUseOffload")
             let sub = parts.count > 1 ? parts[1] : ""
             let minisURLStr = sub.isEmpty ? "minis://\(scope)" : "minis://\(scope)/\(sub)"
             guard let parsed = URL(string: minisURLStr),
-                  let resolved = AIChatViewModel.resolveMinisURL(parsed) else {
+                  let resolved = Self.resolveScopedMinisURL(parsed, callerSid: callerSid) else {
                 throw ModelUseError.invalidInput("Could not resolve '\(url)' — file not found in scope '\(scope)'. Check the path and that the file exists.")
             }
             guard let data = FileManager.default.contents(atPath: resolved.path) else {
@@ -1825,10 +2030,14 @@ private let logger = AppLogger(category: "ModelUseOffload")
         // file:// — keep behavior, but throw on missing.
         if url.hasPrefix("file://") {
             let filePath = String(url.dropFirst("file://".count))
-            // file:///abs/path lives directly on host (no rootfs prefix).
-            // Match the previous behavior: try host path under rootfs first
-            // (which is where iSH-visible files live), then fall back to
-            // the literal path.
+            if filePath.hasPrefix("/var/minis/") {
+                return try Self.resolveImageURL(filePath, callerSid: callerSid, usesExplicitFilesystem: usesExplicitFilesystem)
+            }
+            if usesExplicitFilesystem {
+                throw ModelUseError.invalidInput("file URL '\(url)' is outside /var/minis. Migrated model-use invocations may read embedded images only from explicit host-backed minis scopes; pass the file as a command argument or copy it into /var/minis/workspace first.")
+            }
+            // Legacy compatibility: file:///abs/path lives directly on host
+            // (no rootfs prefix). Try the rootfs first, then the literal path.
             if let data = Self.readImageFile(linuxPath: filePath) {
                 let mime = Self.imageMimeForExtension(filePath)
                 return LLMMessage.ImageAttachment(mimeType: mime, data: data)
@@ -1836,8 +2045,13 @@ private let logger = AppLogger(category: "ModelUseOffload")
             throw ModelUseError.invalidInput("Could not read file:// URL '\(url)' — file not found.")
         }
 
-        // /absolute/path — treat as Linux path inside the iSH rootfs.
+        // /absolute/path — legacy treats it as an iSH rootfs path. The
+        // explicit migration path has no host file object for opaque ext4
+        // paths, so fail closed instead of consulting fakefs or host state.
         if url.hasPrefix("/") {
+            if usesExplicitFilesystem {
+                throw ModelUseError.invalidInput("Image path '\(url)' is outside /var/minis. Opaque guest-image paths cannot be opened as host files; copy the image into /var/minis/workspace or attach it through a host-backed mount first.")
+            }
             if let data = Self.readImageFile(linuxPath: url) {
                 let mime = Self.imageMimeForExtension(url)
                 return LLMMessage.ImageAttachment(mimeType: mime, data: data)

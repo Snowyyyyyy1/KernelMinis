@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "DeviceOffload.h"
 #import <UIKit/UIKit.h>
 #import "NativeOffloadUtils.h"
 #include "kernel/native_offload.h"
@@ -225,7 +226,7 @@ static int cmd_storage(int stdout_fd, BOOL compact, BOOL quiet) {
     return NOFF_EXIT_SUCCESS;
 }
 
-static int device_handler(int argc, char **argv,
+int device_handler(int argc, char **argv,
                            int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

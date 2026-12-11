@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "SpeakOffload.h"
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #import "NativeOffloadUtils.h"
@@ -362,7 +363,7 @@ static int cmd_stop(int argc, char **argv, int stdout_fd, BOOL compact, BOOL qui
 
 // ── Main handler ──
 
-static int speak_handler(int argc, char **argv,
+int speak_handler(int argc, char **argv,
                           int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

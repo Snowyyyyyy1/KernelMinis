@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "VisionOffload.h"
 #import <Vision/Vision.h>
 #import <UIKit/UIKit.h>
 #import "NativeOffloadUtils.h"
@@ -654,7 +655,7 @@ static NSDictionary *do_analyze(CGImageRef image, int argc, char **argv) {
     };
 }
 
-static int vision_handler(int argc, char **argv,
+int vision_handler(int argc, char **argv,
                            int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

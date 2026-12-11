@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "CalendarOffload.h"
 #import <EventKit/EventKit.h>
 #import <UIKit/UIKit.h>
 #import <CoreLocation/CoreLocation.h>
@@ -2300,7 +2301,7 @@ int calendar_cmd_delete_reminder(int argc, char **argv, int stdout_fd, BOOL comp
     return NOFF_EXIT_SUCCESS;
 }
 
-static int calendar_handler(int argc, char **argv,
+int calendar_handler(int argc, char **argv,
                              int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);

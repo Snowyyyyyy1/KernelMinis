@@ -5,6 +5,13 @@
 //  Quick reset button component for easy integration
 //
 
+/**
+ * [INPUT]: depends on RootImageManager for destructive sparse-image reset and SwiftUI for presentation
+ * [OUTPUT]: exports RootfsResetButton and RootfsResetToolbarItem
+ * [POS]: compact settings control that makes root-image reset destructive semantics explicit
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+
 import SwiftUI
 
 /// Quick reset button that can be embedded anywhere in the UI
@@ -39,13 +46,13 @@ struct RootfsResetButton: View {
             }
         }
         .disabled(isProcessing)
-        .alert("Reset Rootfs?", isPresented: $showResetAlert) {
+        .alert("Reset Root Image?", isPresented: $showResetAlert) {
             Button("Cancel", role: .cancel) {}
             Button("Reset", role: .destructive) {
                 performReset(keepBackup: false)
             }
         } message: {
-            Text("This will delete the entire rootfs. All data will be lost. The app will need to restart.")
+            Text("This destructively replaces the root image with a fresh sparse image. Guest data inside the current image will no longer be available to the app. The old image is quarantined for recovery/forensics but is not a user-data backup.")
         }
         .alert("Reset with Backup?", isPresented: $showBackupAlert) {
             Button("Cancel", role: .cancel) {}
@@ -53,7 +60,7 @@ struct RootfsResetButton: View {
                 performReset(keepBackup: true)
             }
         } message: {
-            Text("This will backup /root directory before resetting. You can restore it later.")
+            Text("This attempts to export /root through the runtime file-system hook before destructively resetting the root image. If the export hook is unavailable, nothing is reset.")
         }
     }
 
@@ -87,7 +94,7 @@ struct RootfsResetButton: View {
                 }
             }
         } label: {
-            Label("Reset Rootfs", systemImage: "arrow.clockwise")
+            Label("Reset Root Image", systemImage: "arrow.clockwise")
                 .foregroundColor(.red)
         }
     }
@@ -95,7 +102,7 @@ struct RootfsResetButton: View {
     private var prominentButton: some View {
         VStack(spacing: 12) {
             Button(action: { showResetAlert = true }) {
-                Label("Reset Rootfs", systemImage: "arrow.clockwise")
+                Label("Reset Root Image", systemImage: "arrow.clockwise")
                     .font(.headline)
                     .padding()
                     .frame(maxWidth: .infinity)
@@ -129,28 +136,29 @@ struct RootfsResetButton: View {
 
     private func performReset(keepBackup: Bool) {
         isProcessing = true
-        statusMessage = keepBackup ? "Backing up and resetting..." : "Resetting rootfs..."
+        statusMessage = keepBackup ? "Backing up and resetting..." : "Resetting root image..."
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Task.detached(priority: .userInitiated) {
             do {
-                let backup = try RootfsManager.shared.reset(keepUserData: keepBackup)
+                let backup = try await RootImageManager.shared.reset(keepUserData: keepBackup)
 
-                DispatchQueue.main.async {
+                await MainActor.run {
                     self.isProcessing = false
 
                     if keepBackup, let backup = backup {
-                        self.statusMessage = "✅ Reset complete. Backup at: \(backup.lastPathComponent)"
+                        self.statusMessage = "✅ Reset complete. Export at: \(backup.lastPathComponent)"
                     } else {
-                        self.statusMessage = "✅ Reset complete. Restart app to reinstall."
+                        self.statusMessage = "✅ Reset complete; old image quarantined"
                     }
 
                     // Clear message after 5 seconds
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
                         self.statusMessage = nil
                     }
                 }
             } catch {
-                DispatchQueue.main.async {
+                await MainActor.run {
                     self.isProcessing = false
                     self.statusMessage = "❌ Error: \(error.localizedDescription)"
                 }

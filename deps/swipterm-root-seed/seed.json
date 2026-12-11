@@ -1,0 +1,7 @@
+{
+  "format": "openminis-root-seed-v1",
+  "layers": [
+    { "name": "alpine-minirootfs-3.21.0-aarch64", "file": "alpine-minirootfs.tar.gz", "sha256": "f31202c4070c4ef7de9e157e1bd01cb4da3a2150035d74ea5372c5e86f1efac1" },
+    { "name": "openminis-overlay", "file": "openminis-overlay.tar", "sha256": "1fabbe470917acab8f929a3e5826ae3267fa5fbf44cf15ef958146bc00eeb7b3" }
+  ]
+}

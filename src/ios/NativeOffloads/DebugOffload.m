@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on NativeOffloadUtils, DebugLocalDispatch, and OSLog/file log readers
+ * [OUTPUT]: provides minis-debug command behavior plus DEBUG minis-hangtest handler and abort hook
+ * [POS]: Objective-C implementation of debug offloads within NativeOffloads
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 //
 //  DebugOffload.m
 //  MinisApp
@@ -444,7 +450,7 @@ static int cmd_overlay(int argc, char **argv, int stdout_fd, int stderr_fd, BOOL
 
 #pragma mark - Top-level handler
 
-static int debug_handler(int argc, char **argv,
+int debug_handler(int argc, char **argv,
                           int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);
@@ -514,13 +520,13 @@ static int debug_handler(int argc, char **argv,
 // behaviour under test.
 static atomic_bool g_hangtest_abort = ATOMIC_VAR_INIT(false);
 
-static bool hangtest_abort_requested(int sig) {
+bool hangtest_abort_requested(int sig) {
     atomic_store_explicit(&g_hangtest_abort, true, memory_order_release);
     NSLog(@"[HangTest] abort requested by signal %d", sig);
     return true;
 }
 
-static int hangtest_handler(int argc, char **argv,
+int hangtest_handler(int argc, char **argv,
                             int stdin_fd, int stdout_fd, int stderr_fd) {
     (void)argc; (void)argv; (void)stdin_fd; (void)stderr_fd;
     atomic_store_explicit(&g_hangtest_abort, false, memory_order_release);

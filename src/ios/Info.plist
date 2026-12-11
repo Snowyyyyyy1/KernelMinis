@@ -7,6 +7,8 @@
 		<string>com.openminis.app.liveactivity-refresh</string>
 		<string>com.openminis.app.continued.*</string>
 	</array>
+	<key>CFBundleDisplayName</key>
+	<string>KernelMinis</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: depends on NativeOffloadUtils and ConfigOffloadBridge
+ * [OUTPUT]: provides minis-config command behavior, explicit session/host-file propagation, legacy handler, and registration entry point
+ * [POS]: Objective-C transport implementation of the config offload within NativeOffloads
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 //
 //  ConfigOffload.m
 //  MinisApp
@@ -41,6 +47,7 @@
                                      actorRaw:(NSString * _Nonnull)actorRaw
                                     sessionId:(NSString * _Nullable)sessionId
                              skipConfirmation:(BOOL)skipConfirmation;
++ (NSString * _Nullable)pathNoteForTopic:(NSString * _Nonnull)topic;
 @end
 #endif
 
@@ -134,6 +141,15 @@ static NSString *const HELP_TEXT =
 
 static NSString *get_arg(int argc, char **argv, const char *name) {
     return noff_find_arg(argc, argv, name);
+}
+
+/// Explicit session injected by the Swipterm migration adapter. A user-supplied
+/// --session always wins; the hidden value only replaces the legacy implicit
+/// caller identity and is never read from iSH thread-local state.
+static NSString *effective_session_id(int argc, char **argv) {
+    NSString *explicitSession = get_arg(argc, argv, "--session");
+    if (explicitSession && explicitSession.length > 0) return explicitSession;
+    return get_arg(argc, argv, "--minis-context-session-id");
 }
 
 static int exit_code_from_envelope(NSDictionary *envelope) {
@@ -239,7 +255,7 @@ static int cmd_set(int argc, char **argv, int stdout_fd, int stderr_fd,
     NSString *valueJSON;
     if (fileArg) {
         NSError *readErr = nil;
-        valueJSON = [NSString stringWithContentsOfFile:fileArg
+        valueJSON = [NSString stringWithContentsOfFile:(noff_find_arg(argc, argv, "--minis-host-file-path") ?: fileArg)
                                               encoding:NSUTF8StringEncoding
                                                  error:&readErr];
         if (!valueJSON) {
@@ -256,7 +272,7 @@ static int cmd_set(int argc, char **argv, int stdout_fd, int stderr_fd,
     }
     NSString *caption = get_arg(argc, argv, "--caption");
     NSString *actor = get_arg(argc, argv, "--actor") ?: @"agent";
-    NSString *sessionId = get_arg(argc, argv, "--session");
+    NSString *sessionId = effective_session_id(argc, argv);
     NSDictionary *item = @{@"path": path, @"value_json": valueJSON};
     NSDictionary *envelope = [ConfigOffloadBridge writeFieldsWithItems:@[item]
                                                                 caption:caption
@@ -288,7 +304,7 @@ static int cmd_add(int argc, char **argv, int stdout_fd, int stderr_fd,
     NSString *valueJSON;
     if (fileArg) {
         NSError *readErr = nil;
-        valueJSON = [NSString stringWithContentsOfFile:fileArg
+        valueJSON = [NSString stringWithContentsOfFile:(noff_find_arg(argc, argv, "--minis-host-file-path") ?: fileArg)
                                               encoding:NSUTF8StringEncoding
                                                  error:&readErr];
         if (!valueJSON) {
@@ -307,7 +323,7 @@ static int cmd_add(int argc, char **argv, int stdout_fd, int stderr_fd,
     NSString *path = [topic stringByAppendingString:@".add"];
     NSString *caption = get_arg(argc, argv, "--caption");
     NSString *actor = get_arg(argc, argv, "--actor") ?: @"agent";
-    NSString *sessionId = get_arg(argc, argv, "--session");
+    NSString *sessionId = effective_session_id(argc, argv);
     NSDictionary *item = @{@"path": path, @"value_json": valueJSON};
     NSDictionary *envelope = [ConfigOffloadBridge writeFieldsWithItems:@[item]
                                                                 caption:caption
@@ -357,7 +373,7 @@ static int cmd_set_batch(int argc, char **argv, int stdin_fd, int stdout_fd, int
     }
     NSString *caption = get_arg(argc, argv, "--caption");
     NSString *actor = get_arg(argc, argv, "--actor") ?: @"agent";
-    NSString *sessionId = get_arg(argc, argv, "--session");
+    NSString *sessionId = effective_session_id(argc, argv);
     NSDictionary *envelope = [ConfigOffloadBridge writeFieldsWithItems:items
                                                                 caption:caption
                                                                actorRaw:actor
@@ -402,7 +418,7 @@ static int cmd_audit_revert(int argc, char **argv, int stdout_fd,
     }
     NSString *idStr = [NSString stringWithUTF8String:argv[2]];
     NSString *actor = get_arg(argc, argv, "--actor") ?: @"agent-revert";
-    NSString *sessionId = get_arg(argc, argv, "--session");
+    NSString *sessionId = effective_session_id(argc, argv);
     NSDictionary *envelope = [ConfigOffloadBridge auditRevertWithId:idStr
                                                             actorRaw:actor
                                                            sessionId:sessionId
@@ -413,7 +429,7 @@ static int cmd_audit_revert(int argc, char **argv, int stdout_fd,
 
 // ── Main handler ──
 
-static int config_handler(int argc, char **argv,
+int config_handler(int argc, char **argv,
                           int stdin_fd, int stdout_fd, int stderr_fd) {
     if (noff_has_flag(argc, argv, "--help") || noff_has_flag(argc, argv, "-h")) {
         noff_emit_help(stderr_fd, HELP_TEXT);
