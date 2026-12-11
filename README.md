@@ -23,7 +23,7 @@ KernelMinis problems to them. The original OpenMinis README is kept in
 | Root file system | fakefs directory tree | sparse 64 GiB ext4 image, built on first launch from `deps/swipterm-root-seed` |
 | Sessions | shared tree with symlinks | each command runs in a new mount namespace that binds only its session's directories (`tools/minis-session-exec`) |
 | Host files (`/var/minis`) | fakefs symlinks and `meta.db` rows | virtiofs mounts of the host directories |
-| Speed without a debugger | AOJIT images per package | precompiled guest code linked into the engine (optional, see below) |
+| Speed without a debugger | AOJIT images per package | precompiled guest code linked into the engine (see below) |
 
 The execution layer lives in `src/ios/Execution/`. Native offloads keep their
 behavior and receive the session and host paths explicitly through
@@ -35,9 +35,10 @@ behavior and receive the session and host paths explicitly through
 git clone --recurse-submodules https://github.com/Snowyyyyyy1/KernelMinis.git
 cd KernelMinis
 
-# 1. Engine (Go 1.26, Xcode, GitHub CLI). make downloads the guest and kernel
-#    from the engine's releases and builds both frameworks.
-(cd deps/kernelminis-engine && make)
+# 1. Engine: the submodule is pinned to a release tag (0.1.2026121101), whose
+#    Package.swift downloads the prebuilt frameworks, precompiled guest code
+#    included. To build the engine yourself instead, check out its main branch
+#    and run make there (Go 1.26, GitHub CLI).
 
 # 2. OpenMinis native dependencies, as in BUILDING.md
 ./deps/build_lame.sh && ./deps/build_ffmpeg.sh
@@ -54,14 +55,14 @@ iCloud identifiers with ones your Apple Developer team can register.
 `--revert` restores them. Because the identifiers differ, KernelMinis does not
 share Keychain items, API keys or MCP sign-ins with an installed OpenMinis.
 
-### Precompiled guest code (optional)
+### Precompiled guest code
 
 Without a debugger attached, iOS does not let the app create executable memory,
 so guest code runs in the interpreter. The engine can link precompiled guest
-code instead. The tables are not committed (hundreds of megabytes, translated
-from third-party binaries); generate them on an Apple silicon Mac with
-`deps/kernelminis-engine/Tools/aot_gen/README.md`. The engine's release
-workflow records the same corpus on a GitHub macOS runner.
+code instead. The engine's release workflow records it on a GitHub macOS
+runner and ships it inside the released `LibSwipterm.xcframework`; the engine
+README names the programs it is translated from and their source. To make
+your own, follow `deps/kernelminis-engine/Tools/aot_gen/README.md`.
 
 Measured on macOS with the OpenMinis AOJIT test cases, interpreter only: the
 held-out cases took 13 s without the tables and 5 s with them; the trained
