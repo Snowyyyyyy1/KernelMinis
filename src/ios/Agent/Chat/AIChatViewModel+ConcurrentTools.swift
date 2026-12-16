@@ -12,7 +12,6 @@
 //
 
 import Foundation
-import UIKit
 
 private let ctLogger = AppLogger(category: "AIChatVM")
 
@@ -39,10 +38,33 @@ enum ToolTitleReminder {
 
     static let text = "<system-reminder>\(marker) This is a soft reminder. This tool call has no `tool_title`; please include a short one next time.</system-reminder>"
 
+    /// [FIX-261031-16] For a call that put its title under `title`. Same marker,
+    /// so `stripForDisplay` removes it too.
+    static let wrongKeyText = "<system-reminder>\(marker) This tool call put its title in `title`, but the parameter is named `tool_title`. Please use `tool_title` next time.</system-reminder>"
+
     /// True when the call has no usable title: absent, not a string, or blank.
     static func isMissingTitle(_ args: [String: Any]) -> Bool {
-        guard let title = args["tool_title"] as? String else { return true }
-        return title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        nonBlank(args["tool_title"]) == nil
+    }
+
+    /// [FIX-261031-16] The title to show for a call: `tool_title`, else
+    /// `title`. DeepSeek models write the title under `title` on 44-57% of
+    /// their calls (10-31 tester data), and once a few such calls are in the
+    /// history they keep doing it; the card then fell back to the raw command
+    /// although the model had written a title.
+    static func title(in args: [String: Any]) -> String? {
+        nonBlank(args["tool_title"]) ?? nonBlank(args["title"])
+    }
+
+    /// The call has no `tool_title` but carries one under `title`.
+    static func usesWrongKey(_ args: [String: Any]) -> Bool {
+        isMissingTitle(args) && nonBlank(args["title"]) != nil
+    }
+
+    private static func nonBlank(_ value: Any?) -> String? {
+        guard let s = value as? String,
+              !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return s
     }
 
     /// Only tools whose schema asks for a title (built-in tools); MCP and other
@@ -52,8 +74,8 @@ enum ToolTitleReminder {
     }
 
     /// Append the note to a tool result's content, after the real output.
-    static func appending(to content: String) -> String {
-        content.isEmpty ? text : content + "\n\n" + text
+    static func appending(_ note: String = text, to content: String) -> String {
+        content.isEmpty ? note : content + "\n\n" + note
     }
 
     private static let displayRe = try! NSRegularExpression(
@@ -137,6 +159,15 @@ extension AIChatViewModel {
     /// concurrent child tasks). The outcome carries the toolResult part,
     /// snapshot, and cancellation flag so the dispatcher can collect them
     /// in original tool_use order after every child task completes.
+    /// [FIX-261102-13] What a stopped tool says. The clock is not a user.
+    private var toolCancelReminder: String {
+        SubAgentTerminationRules.stopIsBudget(stoppedForTimeout: helperStoppedForTimeout,
+                                              toolStopForBudget: helperToolStopForBudget,
+                                              userDidCancel: userDidCancel)
+            ? SubAgentTerminationRules.timeCutToolReminder
+            : "<system-reminder>The user cancelled this operation. The returned result may be incomplete.</system-reminder>"
+    }
+
     func executeSingleToolUse(
         tu: StreamResult.ToolEntry,
         msgIdx: Int,
@@ -177,7 +208,7 @@ extension AIChatViewModel {
         // tapped Stop short-circuits with a synthetic cancellation result
         // so history stays paired.
         if Task.isCancelled || self.userDidCancel {
-            let cancelContent = "<system-reminder>The user cancelled this operation. The returned result may be incomplete.</system-reminder>"
+            let cancelContent = toolCancelReminder
             if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
                 messages[msgIdx].blocks[blockIdx].toolStatus = .cancelled
                 messages[msgIdx].blocks[blockIdx].content = cancelContent
@@ -193,6 +224,32 @@ extension AIChatViewModel {
                 snapshotEntry: (toolName: tu.name, snapshot: cancelSnap),
                 snapshotItem: item,
                 cancelled: true
+            )
+        }
+
+        // [FIX-261102-13] The time budget is over: nothing new starts, so the
+        // next request is the wrap-up. This takes no stop signal, so it holds
+        // for every tool, and a call the model made while thinking across the
+        // deadline cannot hold the wrap-up until the hard cut.
+        if helperConfig != nil,
+           SubAgentBudgetClock.skipsTool(wrapUpRequested: helperWrapUpRequested, wrapUpRevoked: helperWrapUpRevoked) {
+            ctLogger.info("[delegate_task] \(tu.name) not started: the time budget is up")
+            let text = SubAgentTerminationRules.toolNotRunText
+            if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
+                messages[msgIdx].blocks[blockIdx].toolStatus = .cancelled
+                messages[msgIdx].blocks[blockIdx].content = text
+            }
+            let snap = ToolSnapshot(type: .text, text: text, mediaRef: nil, duration: nil)
+            let item = ToolSnapshotItem(
+                id: tu.id, toolName: tu.name, snapshot: snap,
+                mediaResolver: await ChatStore.shared.mediaFileURLResolver()
+            )
+            return ToolExecOutcome(
+                toolId: tu.id, toolName: tu.name,
+                resultPart: .toolResult(id: tu.id, name: tu.name, content: text, isError: true),
+                snapshotEntry: (toolName: tu.name, snapshot: snap),
+                snapshotItem: item,
+                cancelled: false
             )
         }
 
@@ -397,7 +454,10 @@ extension AIChatViewModel {
                 "[ToolPreflight] BLOCKED tool=\(tu.name) id=\(tu.id) reason=\"\(preflightError)\" argsKeys=[\(tu.args.keys.sorted().joined(separator: ","))] chunkCount=\(chunkRing.count) lastChunk=<<<\(chunkRing.last?.prefix(500) ?? "")>>>"
             )
             let uiMessage = AppLocalized("Blocked invalid tool call")
-            let modelMessage = "Error: Tool call rejected before execution. \(preflightError) The arguments your client sent were empty or missing required fields — re-issue the call with all required parameters filled in. Do not retry with the same empty arguments."
+            let modelMessage = ToolArgMarkupHint.appending(
+                to: "Error: Tool call rejected before execution. \(preflightError) The arguments your client sent were empty or missing required fields — re-issue the call with all required parameters filled in. Do not retry with the same empty arguments.",
+                name: tu.name, args: tu.args, raw: chunkRing.joined()
+            )
             if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
                 messages[msgIdx].blocks[blockIdx].content = uiMessage
                 messages[msgIdx].blocks[blockIdx].toolStatus = .failed(message: uiMessage)
@@ -430,8 +490,9 @@ extension AIChatViewModel {
             return "{}"
         }()
 
+        let dispatchName = tu.name
         do {
-        switch tu.name {
+        switch dispatchName {
         case "shell_execute":
             let (command, timeout, delay) = parseToolInput(from: argsJson)
 
@@ -572,15 +633,20 @@ extension AIChatViewModel {
                     "[ToolExec] STARTING shell_execute id=\(tu.id.prefix(20)) sid=\(sessionId?.prefix(8) ?? "nil") timeout=\(timeout)s command=\"\(command.prefix(500))\""
                 )
                 #endif
+                // [FEAT-261108-03] The chat that ran the command owns its
+                // minis-open URLs: the parent for a delegate child (its shell
+                // runs under fsSessionId), so a URL opens where the user reads
+                // that run - never over another chat.
+                let urlOwner = fsSessionId ?? sessionId
                 result = try await executeCommand(command, timeout: timeout) { [weak self] line in
                     guard let self else { return }
-                    let (cleanedLine, capturedURLs) = MinisURLMarker.extract(from: line)
-                    if !capturedURLs.isEmpty {
+                    let (cleanedLine, captures) = MinisURLMarker.extractCaptures(from: line)
+                    if !captures.isEmpty {
                         Task { @MainActor in
-                            for raw in capturedURLs {
-                                if let u = URL(string: raw),
+                            for capture in captures {
+                                if let u = URL(string: capture.url),
                                    MinisOpenURLBroker.isSupportedScheme(u.scheme) {
-                                    MinisOpenURLBroker.shared.offer(u)
+                                    MinisOpenURLBroker.shared.offer(u, ownerSessionId: urlOwner, float: capture.float)
                                 }
                             }
                         }
@@ -611,11 +677,12 @@ extension AIChatViewModel {
                 let hasStreamedContent = !existingContent.isEmpty
                     && !existingContent.hasSuffix("Executing...")
                 if !hasStreamedContent {
-                    let (cleaned, capturedURLs) = MinisURLMarker.extract(from: result.output)
-                    for raw in capturedURLs {
-                        if let u = URL(string: raw),
+                    let (cleaned, captures) = MinisURLMarker.extractCaptures(from: result.output)
+                    for capture in captures {
+                        if let u = URL(string: capture.url),
                            MinisOpenURLBroker.isSupportedScheme(u.scheme) {
-                            MinisOpenURLBroker.shared.offer(u)
+                            MinisOpenURLBroker.shared.offer(u, ownerSessionId: fsSessionId ?? sessionId,
+                                                            float: capture.float)
                         }
                     }
                     let resultTrimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -629,7 +696,7 @@ extension AIChatViewModel {
                 // concurrent execution — sibling shell tasks still need
                 // the signal to abort their own delay loops. The outer
                 // dispatcher resets it once per batch.
-                toolOutput = "<system-reminder>The user cancelled this operation. The returned result may be incomplete.</system-reminder>\n" + result.output
+                toolOutput = toolCancelReminder + "\n" + result.output
                 cancelledHere = true
             } else {
                 toolOutput = result.output
@@ -663,6 +730,11 @@ extension AIChatViewModel {
                 ctLogger.info("[EnvVarRedact] shell_execute: masked \(redactHits) env-var value(s) in tool result")
             }
             toolOutput = redactedOut
+            // [T-netmount-p2] A shell command only sees an errno; say which
+            // network disk failed and why (design §9-3).
+            if let hint = Self.networkMountShellHint(toolOutput) {
+                toolOutput += "\n\n" + hint
+            }
 
         case "file_read":
             let fileResult: FileToolResult
@@ -818,17 +890,27 @@ extension AIChatViewModel {
 
         case "read_image":
             let pathArg = toolArgs["path"] as? String ?? ""
-            let resolvedURL = await resolveMinisPath(pathArg)
+            // [T-netmount-p2] A network file is fetched into a local copy
+            // first; its directory in the rootfs is an empty mount point.
+            var networkImageError: String?
+            let resolvedURL: URL?
+            if case .remote(let entry, let inner) = Self.networkRoute(forToolPath: pathArg) {
+                let copy = await Self.localCopyOfNetworkFile(entry, path: inner, toolPath: pathArg)
+                resolvedURL = copy.url
+                networkImageError = copy.error
+            } else {
+                resolvedURL = await resolveMinisPath(pathArg)
+            }
             ctLogger.info("[read_image] pathArg=\(pathArg) resolvedURL=\(resolvedURL?.path ?? "nil") exists=\(resolvedURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)")
             if let resolvedURL {
                 let dataOK = (try? Data(contentsOf: resolvedURL)) != nil
-                let uiOK = (try? Data(contentsOf: resolvedURL)).flatMap { UIImage(data: $0) } != nil
+                let uiOK = (try? Data(contentsOf: resolvedURL)).flatMap { PlatformImage(data: $0) } != nil
                 ctLogger.info("[read_image] dataReadable=\(dataOK) uiImageDecodable=\(uiOK) fileSize=\((try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)[.size]) ?? "?")")
             }
 
             if let fileURL = resolvedURL,
                let fileData = try? Data(contentsOf: fileURL),
-               let uiImage = UIImage(data: fileData) {
+               let uiImage = PlatformImage(data: fileData) {
                 let originalSize = fileData.count
                 let inference = Self.readImageInference(fileData: fileData, image: uiImage)
                 let originalW = inference.originalW
@@ -955,9 +1037,9 @@ extension AIChatViewModel {
                 let fileSize: Int? = resolvedURL.flatMap {
                     (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size]) as? Int
                 }
-                toolOutput = Self.readImageFailureText(pathArg: pathArg,
-                                                      resolved: resolvedURL != nil,
-                                                      fileSize: fileSize)
+                toolOutput = networkImageError ?? Self.readImageFailureText(pathArg: pathArg,
+                                                                           resolved: resolvedURL != nil,
+                                                                           fileSize: fileSize)
                 toolSuccess = false
                 // The live card and the detail sheet render the block's
                 // `content`, which still held the "Reading image <path>…"
@@ -985,9 +1067,9 @@ extension AIChatViewModel {
 
         case UserAskTool.name:
             // [T-user-ask] Waits for the user: card in the chat, a notification
-            // with answer actions when backgrounded, wall-clock timeout. A run
-            // that does not expose the tool (sub agent, Shortcut, job) gets a
-            // plain refusal if the model names it anyway.
+            // with answer actions when backgrounded, wall-clock timeout (none in
+            // a deferred run). A run that does not expose the tool (setting off,
+            // sub agent) gets a plain refusal if the model names it anyway.
             guard userAskExposed else {
                 toolOutput = "Error: user_ask is not available in this run."
                 toolSuccess = false
@@ -1032,7 +1114,7 @@ extension AIChatViewModel {
                 }
                 toolOutput = r.output
                 toolSuccess = r.success
-            case "status", "steer", "cancel":
+            case "status", "steer", "cancel", "extend":
                 let statusResult = executeAgentStatus(args: toolArgs)
                 if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
                     messages[msgIdx].blocks[blockIdx].content = statusResult.output
@@ -1054,7 +1136,7 @@ extension AIChatViewModel {
             toolSuccess = false
         }
         } catch is CancellationError {
-            let cancelContent = "<system-reminder>The user cancelled this operation. The returned result may be incomplete.</system-reminder>"
+            let cancelContent = toolCancelReminder
             let existing = (msgIdx < messages.count && blockIdx < messages[msgIdx].blocks.count)
                 ? messages[msgIdx].blocks[blockIdx].content : ""
             toolOutput = existing.isEmpty ? cancelContent : existing + "\n" + cancelContent
@@ -1072,11 +1154,20 @@ extension AIChatViewModel {
         // Tail cancel-detection: if Task got cancelled mid-execution.
         if !cancelledHere && Task.isCancelled && self.userDidCancel {
             cancelledHere = true
-            toolOutput += "\n<system-reminder>The user cancelled this operation. The returned result may be incomplete.</system-reminder>"
+            toolOutput += "\n" + toolCancelReminder
             if msgIdx < messages.count, blockIdx < messages[msgIdx].blocks.count {
                 messages[msgIdx].blocks[blockIdx].content = toolOutput
                 messages[msgIdx].blocks[blockIdx].toolStatus = .cancelled
             }
+        }
+
+        // [FIX-261105-01] A call that failed argument validation while what the
+        // model sent carries raw <arg_key>/<arg_value> markup is told how to
+        // resend it. Only the error text changes — see ToolArgMarkupHint.
+        if !toolSuccess && !cancelledHere {
+            toolOutput = ToolArgMarkupHint.appending(
+                to: toolOutput, name: tu.name, args: tu.args, raw: tu.inputChunkRing.joined()
+            )
         }
 
         let toolDuration: TimeInterval? = {
@@ -1174,7 +1265,7 @@ extension AIChatViewModel {
                (obj["status"] as? String) == "running" {
                 blk.toolStatus = .running
             }
-            ctLogger.info("[ToolLifecycle] COMPLETED toolId=\(tu.id.prefix(20)) tool=\(tu.name) sid=\(sessionId?.prefix(8) ?? "nil") appState=\(UIApplication.shared.applicationState == .active ? "fg" : "bg") suspended=\(streamingUIUpdatesSuspended) isProcessing=\(isProcessing) success=\(toolSuccess) duration=\(String(format: "%.1f", toolDuration ?? 0))s")
+            ctLogger.info("[ToolLifecycle] COMPLETED toolId=\(tu.id.prefix(20)) tool=\(tu.name) sid=\(sessionId?.prefix(8) ?? "nil") appState=\(AppLifecycle.isActive ? "fg" : "bg") suspended=\(streamingUIUpdatesSuspended) isProcessing=\(isProcessing) success=\(toolSuccess) duration=\(String(format: "%.1f", toolDuration ?? 0))s")
             scrollToBottomSignal.send()
         }
 
@@ -1268,12 +1359,14 @@ extension AIChatViewModel {
         }
         // [T-tool-title-reminder] Same channel as the loop warning above: the
         // detector counts titled calls with no tool_title and hands back the
-        // soft reminder on the 1st, 11th, 21st… of them.
+        // soft reminder on the 1st, 11th, 21st… of them, or the wrong-key note
+        // on every call that used `title` instead [FIX-261031-16].
         let titleDeclared = tools.first(where: { $0.name == tu.name })
             .map { ToolTitleReminder.declaresTitle($0.parameters.keys) } ?? false
-        if toolLoopDetector.recordToolTitle(params: toolArgs, titleDeclared: titleDeclared) != nil {
-            finalOutput = ToolTitleReminder.appending(to: finalOutput)
-            ctLogger.info("[ToolTitleReminder] \(tu.name) came back without tool_title — soft reminder appended")
+        if let note = toolLoopDetector.recordToolTitle(params: toolArgs, titleDeclared: titleDeclared) {
+            finalOutput = ToolTitleReminder.appending(note, to: finalOutput)
+            let why = note == ToolTitleReminder.wrongKeyText ? "used title instead of tool_title" : "came back without tool_title"
+            ctLogger.info("[ToolTitleReminder] \(tu.name) \(why) — soft reminder appended")
         }
 
         // [T-truncated-args-visibility #119] Tell the MODEL when the call it
@@ -1360,7 +1453,7 @@ extension AIChatViewModel {
     /// already follows the rule goes out as its own bytes (it used to be
     /// re-encoded even when small), anything else converted; the snapshot
     /// stores the same bytes (#412).
-    static func readImageInference(fileData: Data, image uiImage: UIImage) -> ReadImageInference {
+    static func readImageInference(fileData: Data, image uiImage: PlatformImage) -> ReadImageInference {
         let originalW = uiImage.cgImage.map { $0.width } ?? Int(uiImage.size.width)
         let originalH = uiImage.cgImage.map { $0.height } ?? Int(uiImage.size.height)
 
