@@ -1,6 +1,5 @@
 import Foundation
 import ImageIO
-import UIKit
 
 private let logger = AppLogger(category: "AIChatVM")
 
@@ -85,7 +84,7 @@ extension AIChatViewModel {
 
     func offloadContextContent(_ content: String, toolId: String, toolName: String, ext: String = "txt") -> String {
         let fm = FileManager.default
-        let sid = sessionId ?? "unknown"
+        let sid = fsSessionId ?? sessionId ?? "unknown"   // [FIX-261107-23]
         let persistDir = Self.minisOffloadsPersistentDir(for: sid)
             .appendingPathComponent("tools", isDirectory: true)
         try? fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
@@ -103,7 +102,7 @@ extension AIChatViewModel {
     /// Returns the Linux-visible path where the file was saved.
     private func offloadContextImage(_ data: Data, toolId: String, mimeType: String) -> String {
         let fm = FileManager.default
-        let sid = sessionId ?? "unknown"
+        let sid = fsSessionId ?? sessionId ?? "unknown"   // [FIX-261107-23]
         let persistDir = Self.minisOffloadsPersistentDir(for: sid)
             .appendingPathComponent("tools", isDirectory: true)
         try? fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
@@ -874,7 +873,7 @@ extension AIChatViewModel {
     /// `Library/MinisChat/minis/<sid>/offloads/`.
     func migrateOffloadsIfNeeded(for sid: String) {
         let fm = FileManager.default
-        let lib = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
+        let lib = AppDirectories.library
         let oldDir = lib.appendingPathComponent("MinisChat/offloads/\(sid)", isDirectory: true)
         guard fm.fileExists(atPath: oldDir.path) else { return }
 
